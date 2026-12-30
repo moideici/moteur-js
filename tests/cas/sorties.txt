@@ -1,0 +1,14 @@
+f0
+f1
+f2
+fin,r,cx
+t0
+z0
+z1
+z2
+2
+a,c
+trop tot
+0,3,6
+499 499 undefined
+20000 199 false

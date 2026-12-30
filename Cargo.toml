@@ -1,0 +1,38 @@
+[package]
+name = "moteur-js"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "moteur_js"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moteur-js"
+path = "src/main.rs"
+
+[dependencies]
+oxc_allocator = "0.165"
+oxc_ast = "0.165"
+oxc_ast_visit = "0.165"
+oxc_parser = "0.165"
+oxc_semantic = "0.165"
+oxc_span = "0.165"
+oxc_syntax = "0.165"
+oxc_str = "0.165"
+ryu-js = "1"
+rustc-hash = "2"
+blake3 = "1"
+regress = { version = "0.12", features = ["utf16"] }
+libc = "0.2.192"
+unicode-normalization = "0.1.26"
+
+[features]
+compter = []
+
+# Version publiée : optimisée d'un bloc.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

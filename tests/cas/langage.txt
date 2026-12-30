@@ -1,0 +1,15 @@
+a12.5
+2-4-6
+5
+25
+0,1,2
+3
+Cannot read properties of null (reading 'x')
+undef is not defined
+10 2 objectfunctionnumber
+3,x,y
+t2énull
+a,b,z 0.30000000000000004 1073741824 4294967295 2 -2
+5
+2
+fin 0

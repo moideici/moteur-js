@@ -1,0 +1,2746 @@
+//! Arbre d'`oxc` → instructions. Une construction absente ne fait échouer que la fonction qui la
+//! contient, et seulement si elle est appelée (`NonGere`).
+use crate::code::*;
+use crate::tas::{ent, tient, FAUX, INDEF, NUL, TROU, VRAI};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::reference::ReferenceId;
+use oxc_syntax::scope::ScopeId;
+use oxc_syntax::symbol::SymbolId;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+type E<T = ()> = Result<T, String>;
+type Rg = u16;
+
+/// Table des variables globales, partagée entre les scripts.
+pub trait Globales {
+    fn index(&mut self, nom: &str) -> u32;
+}
+
+#[derive(Clone, Copy)]
+enum Lieu {
+    Reg(Rg),
+    /// (niveau absolu de contexte, rang)
+    Ctx(u16, u16),
+    Global(u32),
+    /// À chercher d'abord dans des objets `with` (rang dans `avecs`).
+    Avec(u32),
+}
+/// `finally` en attente : recopié à chaque sortie du bloc qu'il protège.
+#[derive(Clone, Copy)]
+struct Final<'a> {
+    /// `None` : fermer l'itérateur `iter`.
+    bloc: Option<&'a BlockStatement<'a>>,
+    iter: Rg,
+    ctx: u16,
+    essais: u16,
+}
+struct Boucle {
+    etiquette: Option<String>,
+    sorties: Vec<usize>,
+    reprises: Vec<usize>,
+    boucle: bool,
+    ctx: u16,
+    essais: u16,
+    finals: usize,
+}
+struct Cadre<'a> {
+    finals: Vec<Final<'a>>,
+    f: Fonction,
+    libre: Rg,
+    /// Dernière instruction visée par un saut : rien ne se combine avec ce qui la précède.
+    cible: usize,
+    /// Contextes ouverts au-dessus de cette fonction, elle comprise.
+    ctx: u16,
+    boucles: Vec<Boucle>,
+    essais: u16,
+    /// Où vit `arguments`.
+    arguments: Option<Lieu>,
+    /// Registres tenus par une variable.
+    locaux: Vec<bool>,
+    constantes: FxHashMap<String, u32>,
+    gen: bool,
+    asy: bool,
+    fleche: bool,
+    /// Constructeur d'une classe dérivée.
+    derive: bool,
+}
+/// Par variable : numérotées de suite, un tableau suffit.
+#[derive(Clone)]
+struct Table<T>(Vec<Option<T>>);
+impl<T> Table<T> {
+    fn get(&self, s: &SymbolId) -> Option<&T> {
+        self.0[s.index()].as_ref()
+    }
+    fn insert(&mut self, s: SymbolId, v: T) {
+        self.0[s.index()] = Some(v);
+    }
+    fn contains_key(&self, s: &SymbolId) -> bool {
+        self.0[s.index()].is_some()
+    }
+}
+impl<T> std::ops::Index<&SymbolId> for Table<T> {
+    type Output = T;
+    fn index(&self, s: &SymbolId) -> &T {
+        self.get(s).unwrap()
+    }
+}
+struct Ensemble(Vec<bool>);
+impl Ensemble {
+    fn contains(&self, s: &SymbolId) -> bool {
+        self.0[s.index()]
+    }
+    fn insert(&mut self, s: SymbolId) {
+        self.0[s.index()] = true;
+    }
+}
+
+struct Comp<'a, 'g> {
+    sc: &'a Scoping,
+    g: &'g mut dyn Globales,
+    p: Programme,
+    lieux: Table<Lieu>,
+    captures: Ensemble,
+    /// `let` ou `const` qu'un chemin pourrait lire avant sa déclaration.
+    tot: Ensemble,
+    c: Vec<Cadre<'a>>,
+    noms: FxHashMap<String, u32>,
+    src: &'a str,
+    /// Position du script dans les scripts déjà chargés.
+    decalage: u32,
+    etiquette: Option<String>,
+    restes: (u16, u16),
+    /// Sauts des `?.` en cours, par chaîne.
+    chaines: Vec<Vec<usize>>,
+    /// Classes ouvertes : identité et noms privés.
+    classes: Vec<(u32, Vec<String>)>,
+    /// Drapeaux de la prochaine fonction ; `champs` : elle commence par initialiser ceux de l'objet.
+    extra: u32,
+    champs: bool,
+    /// Objets des `with` ouverts, et portée de chacun.
+    avec: Vec<(Lieu, ScopeId)>,
+    /// Noms à chercher d'abord dans ces objets.
+    avecs: Vec<(String, Vec<Lieu>, Lieu)>,
+}
+
+/// Mémoire de l'arbre syntaxique, d'un bloc. Ses pages sont demandées en une fois au système : une par une,
+/// elles coûteraient autant que l'analyse elle-même.
+fn arene(source: usize) -> Allocator {
+    let n = source * 16;
+    if n < 1 << 18 {
+        return Allocator::default();
+    }
+    let al = Allocator::with_capacity(n);
+    // L'arène se remplit depuis la fin.
+    let p = al.alloc(0u8) as *mut u8 as usize;
+    let (a, b) = ((p - (n - 4096)).next_multiple_of(4096), p & !4095);
+    if b > a {
+        // SAFETY : pages entières à l'intérieur du bloc réservé ; `MADV_POPULATE_WRITE` n'en change pas le contenu. Un refus est sans effet.
+        unsafe { libc::madvise(a as *mut _, b - a, 23) };
+    }
+    al
+}
+pub fn compiler(src: &str, g: &mut dyn Globales, decalage: u32) -> E<Programme> {
+    let al = arene(src.len());
+    let r = oxc_parser::Parser::new(&al, src, SourceType::default().with_script(true)).parse();
+    if let Some(e) = r.diagnostics.first() {
+        return Err(format!("SyntaxError: {e}"));
+    }
+    let prog = al.alloc(r.program);
+    let sem = SemanticBuilder::new().with_check_syntax_error(true).build(prog);
+    if let Some(e) = sem.diagnostics.first() {
+        return Err(format!("SyntaxError: {e}"));
+    }
+    let sem = sem.semantic;
+    let sc = sem.scoping();
+    // Capturée : lue ou écrite depuis une autre fonction que celle qui la déclare.
+    let fonction = |mut s: ScopeId| loop {
+        if sc.scope_flags(s).is_function() {
+            return Some(s);
+        }
+        match sc.scope_parent_id(s) {
+            Some(p) => s = p,
+            None => return None,
+        }
+    };
+    let mut d = Declarations::default();
+    d.visit_program(prog);
+    let mut captures = Ensemble(vec![false; sc.symbols_len()]);
+    for sy in sc.symbol_ids() {
+        let f = fonction(sc.symbol_scope_id(sy));
+        if sc.get_resolved_references(sy).any(|r| fonction(r.scope_id()) != f) || (!d.champs.is_empty() && sc.get_resolved_reference_ids(sy).iter().any(|r| d.champs.contains(r))) {
+            captures.insert(sy);
+        }
+    }
+    let mut tot = Ensemble(vec![false; sc.symbols_len()]);
+    for (s, fin) in d.l {
+        let sc_ = sc.symbol_scope_id(s);
+        if captures.contains(&s) || d.aiguillages.contains(&sc_) || sc.get_resolved_reference_ids(s).iter().any(|r| d.lues.get(r.index()).is_some_and(|&p| p < fin)) {
+            tot.insert(s);
+        }
+    }
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![] };
+    c.p.fonctions.push(vide("", (0, src.len() as u32)));
+    c.ouvrir("", 0, 0, (0, src.len() as u32));
+    // Déclarations du script : globales.
+    let racine = sc.root_scope_id();
+    for sy in sc.symbol_ids() {
+        if sc.symbol_scope_id(sy) == racine {
+            let i = c.g.index(sc.symbol_name(sy));
+            c.lieux.insert(sy, Lieu::Global(i));
+            if !sc.symbol_flags(sy).is_block_scoped() {
+                c.emet32(Op::GlobalVar, 0, i);
+            }
+        }
+    }
+    if !sc.scope_flags(sc.root_scope_id()).is_strict_mode() {
+        c.h().f.drapeaux |= F_LAXE;
+    }
+    // Valeur du script : celle de sa dernière expression.
+    let fin = match prog.body.split_last() {
+        Some((Statement::ExpressionStatement(e), l)) if !prog.body.iter().any(|s| matches!(s, Statement::FunctionDeclaration(_))) => {
+            c.corps(l).map_err(|e| format!("non géré : {e}"))?;
+            Some(e)
+        }
+        _ => {
+            c.corps(&prog.body).map_err(|e| format!("non géré : {e}"))?;
+            None
+        }
+    };
+    if let Some(e) = fin {
+        let r = c.expr(&e.expression).map_err(|e| format!("non géré : {e}"))?;
+        c.emet(Op::Rendre, r, 0, 0);
+    }
+    c.emet(Op::RendreIndef, 0, 0, 0);
+    let f = c.c.pop().unwrap().f;
+    c.p.fonctions[0] = f;
+    Ok(c.p)
+}
+fn vide(nom: &str, source: (u32, u32)) -> Fonction {
+    Fonction { ins: vec![], consts: vec![], caches: vec![], registres: 1, params: 0, longueur: 0, drapeaux: 0, nom: nom.into(), source }
+}
+
+/// Variables de bloc, avec la fin de leur déclaration.
+#[derive(Default)]
+struct Declarations {
+    l: Vec<(SymbolId, u32)>,
+    aiguillages: FxHashSet<ScopeId>,
+    /// Position de chaque usage.
+    lues: Vec<u32>,
+    /// Usages dans un initialiseur de champ ou un bloc statique, qui sont compilés en fonctions.
+    champs: FxHashSet<ReferenceId>,
+    dans_champ: u32,
+}
+impl<'a> Visit<'a> for Declarations {
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        if let Some(r) = i.reference_id.get() {
+            if r.index() >= self.lues.len() {
+                self.lues.resize(r.index() + 1, u32::MAX)
+            }
+            self.lues[r.index()] = i.span.start;
+        }
+        if self.dans_champ > 0 {
+            self.champs.extend(i.reference_id.get());
+        }
+    }
+    fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
+        self.visit_property_key(&p.key);
+        self.dans_champ += 1;
+        if let Some(v) = &p.value {
+            self.visit_expression(v);
+        }
+        self.dans_champ -= 1;
+    }
+    fn visit_static_block(&mut self, b: &StaticBlock<'a>) {
+        self.dans_champ += 1;
+        walk::walk_static_block(self, b);
+        self.dans_champ -= 1;
+    }
+    fn visit_variable_declaration(&mut self, v: &VariableDeclaration<'a>) {
+        if !v.kind.is_var() {
+            for d in &v.declarations {
+                for b in d.id.get_binding_identifiers() {
+                    self.l.extend(b.symbol_id.get().map(|s| (s, d.span.end)));
+                }
+            }
+        }
+        walk::walk_variable_declaration(self, v);
+    }
+    fn visit_switch_statement(&mut self, s: &SwitchStatement<'a>) {
+        self.aiguillages.extend(s.scope_id.get());
+        walk::walk_switch_statement(self, s);
+    }
+}
+
+/// L'expression peut-elle affecter une variable locale (hors fonctions internes) ?
+#[derive(Default)]
+struct Affecte(bool);
+impl<'a> Visit<'a> for Affecte {
+    fn visit_assignment_expression(&mut self, _: &AssignmentExpression<'a>) {
+        self.0 = true
+    }
+    fn visit_update_expression(&mut self, _: &UpdateExpression<'a>) {
+        self.0 = true
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
+fn affecte(e: &Expression) -> bool {
+    if matches!(e, Expression::Identifier(_) | Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::NullLiteral(_) | Expression::BooleanLiteral(_) | Expression::ThisExpression(_)) {
+        return false;
+    }
+    let mut a = Affecte::default();
+    walk::walk_expression(&mut a, e);
+    a.0 || matches!(e, Expression::AssignmentExpression(_) | Expression::UpdateExpression(_))
+}
+
+pub type ProgrammeRef<'a> = &'a Programme;
+pub const TYPES: [&str; 7] = ["undefined", "object", "boolean", "number", "string", "symbol", "function"];
+
+impl<'a> Comp<'a, '_> {
+    // ---- cadre ----
+    fn ouvrir(&mut self, nom: &str, params: u16, ctx: u16, source: (u32, u32)) {
+        let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
+        f.params = params;
+        f.registres = params + 1;
+        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), gen: false, asy: false, fleche: false, derive: false });
+    }
+    fn h(&mut self) -> &mut Cadre<'a> {
+        self.c.last_mut().unwrap()
+    }
+    fn reg(&mut self) -> Rg {
+        let c = self.h();
+        let r = c.libre;
+        c.libre += 1;
+        c.f.registres = c.f.registres.max(c.libre);
+        r
+    }
+    fn emet(&mut self, op: Op, a: u16, b: u16, c: u16) -> usize {
+        let h = self.h();
+        // Deux copies vers des registres voisins (arguments d'un appel) : une seule instruction.
+        if op == Op::Copie && h.f.ins.len() > h.cible {
+            let x = h.f.ins.last_mut().unwrap();
+            if *x as u16 == Op::Copie as u16 && a > 0 && (*x >> 16) as u16 == a - 1 {
+                *x = ins(Op::Copie2, a - 1, (*x >> 32) as u16, b);
+                return h.f.ins.len() - 1;
+            }
+        }
+        h.f.ins.push(ins(op, a, b, c));
+        h.f.ins.len() - 1
+    }
+    fn emet32(&mut self, op: Op, a: u16, x: u32) -> usize {
+        let f = &mut self.h().f;
+        f.ins.push(ins32(op, a, x));
+        f.ins.len() - 1
+    }
+    fn ici(&mut self) -> usize {
+        let h = self.h();
+        h.cible = h.f.ins.len();
+        h.cible
+    }
+    /// Fait arriver le saut `i` à l'instruction `la` (relatif à l'instruction suivante).
+    fn viser(&mut self, i: usize, la: usize) -> E {
+        let d = la as i64 - i as i64 - 1;
+        let f = &mut self.h().f;
+        let x = f.ins[i];
+        let op = x as u16;
+        if op == Op::Saut as u16 || op == Op::Essayer as u16 {
+            f.ins[i] = x & 0xffff_ffff | (d as i32 as u32 as u64) << 32;
+        } else {
+            if d.abs() > 32000 {
+                return Err("fonction trop longue".into());
+            }
+            f.ins[i] = x & 0xffff_ffff_ffff | (d as i16 as u16 as u64) << 48;
+        }
+        Ok(())
+    }
+    fn poser(&mut self, l: Vec<usize>) -> E {
+        let la = self.ici();
+        l.into_iter().try_for_each(|i| self.viser(i, la))
+    }
+    fn constante(&mut self, k: Constante) -> u32 {
+        if let Constante::Texte(s) = &k {
+            if let Some(&i) = self.h().constantes.get(s) {
+                return i;
+            }
+        }
+        let c = self.h();
+        let i = c.f.consts.len() as u32;
+        if let Constante::Texte(s) = &k {
+            c.constantes.insert(s.clone(), i);
+        }
+        c.f.consts.push(k);
+        i
+    }
+    fn cache(&mut self, nom: &str) -> E<u16> {
+        let n = match self.noms.get(nom) {
+            Some(&n) => n,
+            None => {
+                let n = self.p.noms.len() as u32;
+                self.p.noms.push(nom.into());
+                self.noms.insert(nom.into(), n);
+                n
+            }
+        };
+        let f = &mut self.h().f;
+        f.caches.push(n);
+        u16::try_from(f.caches.len() - 1).map_err(|_| "trop de propriétés".into())
+    }
+    fn texte(&mut self, d: Option<Rg>, s: &str) -> Rg {
+        let k = self.constante(Constante::Texte(s.into()));
+        let d = d.unwrap_or_else(|| self.reg());
+        self.emet32(Op::Const, d, k);
+        d
+    }
+    fn texte_js(&mut self, d: Option<Rg>, s: &oxc_str::JSStr<'a>) -> Rg {
+        if let Some(s) = s.as_str() {
+            return self.texte(d, &vrai(s));
+        }
+        let k = self.constante(Constante::Texte16(s.encode_utf16().collect()));
+        let d = d.unwrap_or_else(|| self.reg());
+        self.emet32(Op::Const, d, k);
+        d
+    }
+    fn imm(&mut self, d: Option<Rg>, v: u32) -> Rg {
+        let d = d.unwrap_or_else(|| self.reg());
+        self.emet32(Op::Imm, d, v);
+        d
+    }
+
+    // ---- variables ----
+    fn lire(&mut self, l: Lieu, d: Option<Rg>) -> Rg {
+        match l {
+            Lieu::Reg(r) => match d {
+                Some(d) if d != r => {
+                    self.emet(Op::Copie, d, r, 0);
+                    d
+                }
+                _ => r,
+            },
+            Lieu::Ctx(n, i) => {
+                let d = d.unwrap_or_else(|| self.reg());
+                let p = self.h().ctx - n;
+                self.emet(Op::LireCtx, d, p, i);
+                d
+            }
+            Lieu::Global(i) => {
+                let d = d.unwrap_or_else(|| self.reg());
+                self.emet32(Op::LireGlobal, d, i);
+                d
+            }
+            Lieu::Avec(n) => {
+                let d = d.unwrap_or_else(|| self.reg());
+                self.par_avec(n, |s, o, k| {
+                    let _ = s.lire_membre(d, o, k);
+                }, |s, l| {
+                    s.lire(l, Some(d));
+                });
+                d
+            }
+        }
+    }
+    fn ecrire(&mut self, l: Lieu, r: Rg) {
+        match l {
+            Lieu::Avec(n) => self.par_avec(n, |s, o, k| {
+                let _ = s.ecrire_membre(o, k, r);
+            }, |s, l| s.ecrire(l, r)),
+            Lieu::Reg(x) if x == r => {}
+            Lieu::Reg(x) => {
+                self.emet(Op::Copie, x, r, 0);
+            }
+            Lieu::Ctx(n, i) => {
+                let p = self.h().ctx - n;
+                self.emet(Op::EcrireCtx, r, p, i);
+            }
+            Lieu::Global(i) => {
+                self.emet32(Op::EcrireGlobal, r, i);
+            }
+        }
+    }
+    fn lieu(&mut self, i: &IdentifierReference) -> E<Lieu> {
+        let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
+        match s {
+            Some(s) => self.lieux.get(&s).copied().ok_or_else(|| format!("variable {} inconnue", i.name)),
+            None => Ok(Lieu::Global(self.g.index(&i.name))),
+        }
+        .map(|l| {
+            // Les `with` ouverts entre l'usage et la déclaration passent d'abord.
+            let mut o = vec![];
+            for &(ou, portee) in self.avec.iter().rev() {
+                let mut x = s.map(|s| self.sc.symbol_scope_id(s));
+                while x.is_some() && x != Some(portee) {
+                    x = self.sc.scope_parent_id(x.unwrap());
+                }
+                if x.is_some() {
+                    break;
+                }
+                o.push(ou);
+            }
+            if o.is_empty() {
+                return l;
+            }
+            self.avecs.push((i.name.to_string(), o, l));
+            Lieu::Avec(self.avecs.len() as u32 - 1)
+        })
+    }
+    /// Cherche le nom dans les `with` : `trouve(self, objet, nom)` s'il y est, sinon `sinon`.
+    fn par_avec(&mut self, n: u32, trouve: impl Fn(&mut Self, Rg, &Cle), sinon: impl FnOnce(&mut Self, Lieu)) {
+        let (nom, o, l) = self.avecs[n as usize].clone();
+        let mut fins = vec![];
+        for x in o {
+            let sauve = self.h().libre;
+            let o = self.reg();
+            self.lire(x, Some(o));
+            let k = self.texte(None, &nom);
+            self.emet(Op::Dans, k, k, o);
+            let j = self.emet(Op::SautF, k, 0, 0);
+            trouve(self, o, &Cle::Nom(nom.clone()));
+            fins.push(self.emet(Op::Saut, 0, 0, 0));
+            let _ = self.poser(vec![j]);
+            self.h().libre = sauve;
+        }
+        sinon(self, l);
+        let _ = self.poser(fins);
+    }
+    fn surveillee(&self, i: &IdentifierReference) -> bool {
+        i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id()).is_some_and(|s| self.tot.contains(&s))
+    }
+    fn controler(&mut self, i: &IdentifierReference, l: Lieu) {
+        // Les globales sont contrôlées à chaque lecture par `LireGlobal`.
+        if !matches!(l, Lieu::Global(_)) && self.surveillee(i) {
+            let sauve = self.h().libre;
+            let r = self.lire(l, None);
+            let x = self.h().f.ins.last_mut().unwrap();
+            if matches!(l, Lieu::Ctx(..)) && *x as u16 == Op::LireCtx as u16 {
+                *x = *x & !0xffff | Op::LireCtxV as u64;
+            } else {
+                self.emet(Op::Verifier, r, 0, 0);
+            }
+            self.h().libre = sauve;
+        }
+    }
+    /// Place les variables déclarées dans `s`. Rend vrai si un contexte a été ouvert.
+    fn declarer(&mut self, s: Option<ScopeId>, sauf: &[SymbolId]) -> bool {
+        let Some(s) = s else { return false };
+        let mut l: Vec<SymbolId> = self.sc.iter_bindings_in(s).filter(|x| !sauf.contains(x) && !self.lieux.contains_key(x)).collect();
+        l.sort();
+        l.dedup();
+        let cap: Vec<SymbolId> = l.iter().copied().filter(|x| self.captures.contains(x)).collect();
+        for x in l {
+            if !self.captures.contains(&x) {
+                // Les registres sont vidés à l'entrée de la fonction ; `let x;` réinitialise lui-même.
+                let r = self.reg();
+                self.local(x, r);
+                if self.tot.contains(&x) {
+                    self.imm(Some(r), TROU);
+                }
+            }
+        }
+        if cap.is_empty() {
+            return false;
+        }
+        self.emet32(Op::OuvrirCtx, 0, cap.len() as u32);
+        self.h().ctx += 1;
+        let n = self.h().ctx;
+        cap.iter().enumerate().for_each(|(i, &x)| {
+            self.lieux.insert(x, Lieu::Ctx(n, i as u16));
+        });
+        let l: Vec<u16> = cap.iter().enumerate().filter(|x| self.tot.contains(x.1)).map(|x| x.0 as u16).collect();
+        if !l.is_empty() {
+            let r = self.imm(None, TROU);
+            for i in l {
+                self.emet(Op::EcrireCtx, r, 0, i);
+            }
+        }
+        true
+    }
+    fn fermer(&mut self, ouvert: bool) {
+        if ouvert {
+            self.emet(Op::FermerCtx, 1, 0, 0);
+            self.h().ctx -= 1;
+        }
+    }
+
+    // ---- fonctions ----
+    fn fonction(&mut self, nom: &str, scope: ScopeId, params: &'a FormalParameters<'a>, corps: &'a [Statement<'a>], expr: Option<&'a Expression<'a>>, fleche: bool, propre: Option<SymbolId>, span: oxc_span::Span, genre: (bool, bool), d: Option<Rg>) -> E<Rg> {
+        let (extra, champs) = (std::mem::take(&mut self.extra), std::mem::take(&mut self.champs));
+        let chaines = std::mem::take(&mut self.chaines);
+        let num = self.p.fonctions.len();
+        self.p.fonctions.push(vide(nom, (span.start, span.end)));
+        let ctx = self.h().ctx;
+        let ceci = if fleche { Some(()) } else { None };
+        let n = params.items.len() as u16;
+        self.ouvrir(nom, n + params.rest.is_some() as u16, ctx, (span.start, span.end));
+        let h = self.h();
+        (h.gen, h.asy, h.fleche, h.derive) = (genre.0, genre.1, fleche, extra & F_DERIVE != 0);
+        h.f.drapeaux = extra | if genre.0 { F_GEN } else { 0 } | if genre.1 { F_ASYNC } else { 0 };
+        if !self.sc.scope_flags(scope).is_strict_mode() {
+            self.h().f.drapeaux |= F_LAXE;
+        }
+        let r = if n > 250 { Err("trop de paramètres".into()) } else { self.corps_fonction(scope, params, corps, expr, propre, champs) };
+        self.chaines = chaines;
+        let mut c = self.c.pop().unwrap();
+        if let Err(e) = r {
+            self.p.non_geres.push(format!("{nom} : {e}"));
+            let k = c.f.consts.len() as u32;
+            c.f.consts.push(Constante::Texte(format!("non géré : {e}")));
+            c.f.ins = vec![ins32(Op::NonGere, 0, k)];
+            c.f.caches.clear();
+            c.f.drapeaux |= F_NON_GERE;
+        }
+        if ceci.is_some() {
+            c.f.drapeaux |= F_FLECHE;
+        }
+        c.f.longueur = params.items.iter().take_while(|p| p.initializer.is_none()).count() as u16;
+        self.p.fonctions[num] = c.f;
+        let d = d.unwrap_or_else(|| self.reg());
+        let k = self.constante(Constante::Fonction(num));
+        self.emet32(Op::Fermeture, d, k);
+        Ok(d)
+    }
+    fn corps_fonction(&mut self, scope: ScopeId, params: &'a FormalParameters<'a>, corps: &'a [Statement<'a>], expr: Option<&'a Expression<'a>>, propre: Option<SymbolId>, champs: bool) -> E {
+        /// `arguments` : lu directement, lu depuis une fléchée.
+        struct Args(bool, bool, u32);
+        impl<'a> Visit<'a> for Args {
+            fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+                if i.name == "arguments" {
+                    self.0 = true;
+                    self.1 |= self.2 > 0;
+                }
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
+                self.2 += 1;
+                walk::walk_arrow_function_expression(self, f);
+                self.2 -= 1;
+            }
+        }
+        let (fleche, gen, asy) = (self.h().fleche, self.h().gen, self.h().asy);
+        let mut args = None;
+        let mut partage = false;
+        if !fleche {
+            let mut va = Args(false, false, 0);
+            corps.iter().for_each(|s| va.visit_statement(s));
+            va.visit_formal_parameters(params);
+            if let Some(e) = expr {
+                va.visit_expression(e);
+            }
+            if va.0 {
+                self.h().f.drapeaux |= F_ARGUMENTS;
+                let r = self.reg();
+                self.emet(Op::Arguments, r, 0, 0);
+                args = Some(r);
+                partage = va.1;
+            }
+        }
+        self.h().arguments = args.map(Lieu::Reg);
+        if params.rest.is_some() {
+            self.h().f.drapeaux |= F_RESTE;
+            let r = params.items.len() as u16;
+            self.emet(Op::Reste, r + 1, r, 0);
+        }
+        // Fonction asynchrone : toute erreur, paramètres compris, rejette la promesse.
+        let mut garde = None;
+        if asy && !gen {
+            self.emet(Op::AsyncDebut, 0, 0, 0);
+            garde = Some(self.emet(Op::Essayer, 0, 0, 0));
+            self.h().essais += 1;
+        }
+        if partage {
+            self.emet32(Op::OuvrirCtx, 0, 1);
+            self.h().ctx += 1;
+            let l = Lieu::Ctx(self.h().ctx, 0);
+            self.ecrire(l, args.unwrap());
+            self.h().arguments = Some(l);
+        }
+        // Paramètres : en registre, recopiés dans le contexte s'ils sont capturés.
+        let mut simples = vec![];
+        for (i, p) in params.items.iter().enumerate() {
+            if let BindingPattern::BindingIdentifier(b) = &p.pattern {
+                simples.push((b.symbol_id.get().unwrap(), i as u16 + 1));
+            }
+        }
+        if let Some(r) = &params.rest {
+            if let BindingPattern::BindingIdentifier(b) = &r.rest.argument {
+                simples.push((b.symbol_id.get().unwrap(), params.items.len() as u16 + 1));
+            }
+        }
+        for &(s, r) in &simples {
+            if !self.captures.contains(&s) {
+                self.lieux.insert(s, Lieu::Reg(r));
+            }
+        }
+        self.declarer(Some(scope), &[]);
+        for &(s, r) in &simples {
+            if self.captures.contains(&s) {
+                let l = self.lieux[&s];
+                self.ecrire(l, r);
+            }
+        }
+        if let Some(s) = propre {
+            if self.sc.symbol_scope_id(s) == scope || !self.lieux.contains_key(&s) {
+                // Nom propre d'une expression de fonction : visible d'elle-même.
+                let r = self.reg();
+                self.emet(Op::CeCadre, r, 0, 0);
+                match self.lieux.get(&s) {
+                    Some(&l) => self.ecrire(l, r),
+                    None if self.captures.contains(&s) => {
+                        self.emet32(Op::OuvrirCtx, 0, 1);
+                        self.h().ctx += 1;
+                        let l = Lieu::Ctx(self.h().ctx, 0);
+                        self.lieux.insert(s, l);
+                        self.ecrire(l, r);
+                    }
+                    None => self.local(s, r),
+                }
+            }
+        }
+        for (i, p) in params.items.iter().enumerate() {
+            let r = i as u16 + 1;
+            if let Some(e) = &p.initializer {
+                let j = self.emet(Op::SautPasIndef, r, 0, 0);
+                self.vers(e, r)?;
+                if let BindingPattern::BindingIdentifier(b) = &p.pattern {
+                    let l = self.lieux[&b.symbol_id.get().unwrap()];
+                    self.ecrire(l, r);
+                }
+                self.poser(vec![j])?;
+            }
+            if !matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
+                self.motif(&p.pattern, r)?;
+            }
+        }
+        if gen {
+            self.emet(Op::GenDebut, asy as u16, 0, 0);
+            garde = Some(self.emet(Op::Essayer, 0, 0, 0));
+            self.h().essais += 1;
+        }
+        if champs {
+            self.emet(Op::Champs, 0, 0, 0);
+        }
+        if let Some(e) = expr {
+            let r = self.expr(e)?;
+            self.rendre(Some(r));
+        } else {
+            self.corps(corps)?;
+            self.rendre(None);
+        }
+        if let Some(g) = garde {
+            self.poser(vec![g])?;
+            let r = self.reg();
+            self.emet(Op::Attrape, r, 0, 0);
+            self.emet(if gen { Op::GenFin } else { Op::AsyncRejeter }, r, 0, 0);
+        }
+        Ok(())
+    }
+    fn rendre(&mut self, r: Option<Rg>) {
+        let op = match (self.h().gen, self.h().asy) {
+            (true, _) => Op::GenRendre,
+            (_, true) => Op::AsyncRendre,
+            _ => {
+                match r {
+                    Some(r) => self.emet(Op::Rendre, r, 0, 0),
+                    None => self.emet(Op::RendreIndef, 0, 0, 0),
+                };
+                return;
+            }
+        };
+        let r = r.unwrap_or_else(|| self.imm(None, INDEF));
+        self.emet(op, r, 0, 0);
+    }
+    /// a ← await r
+    fn attendre(&mut self, a: Rg, r: Rg) {
+        if self.h().gen {
+            let t = self.reg();
+            self.emet(Op::Emballer, t, r, 0);
+            self.emet(Op::Ceder, a, t, 0);
+        } else {
+            self.emet(Op::Attendre, a, r, 0);
+        }
+    }
+    /// Début d'un bloc d'exception écrit par la page.
+    fn attrape(&mut self) -> Rg {
+        let r = self.reg();
+        self.emet(Op::Attrape, r, 0, 0);
+        if self.h().gen {
+            self.emet(Op::Relancer, r, 0, 0);
+        }
+        r
+    }
+    fn corps(&mut self, l: &'a [Statement<'a>]) -> E {
+        for s in l {
+            if let Statement::FunctionDeclaration(f) = s {
+                let sauve = self.h().libre;
+                let i = f.id.as_ref().unwrap();
+                let r = self.fn_expr(f, i.name.as_str(), None)?;
+                let l = self.lieux[&i.symbol_id.get().unwrap()];
+                self.ecrire(l, r);
+                self.h().libre = sauve;
+            }
+        }
+        l.iter().try_for_each(|s| self.instr(s))
+    }
+    fn fn_expr(&mut self, f: &'a Function<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
+        let propre = if f.is_expression() { f.id.as_ref().and_then(|i| i.symbol_id.get()) } else { None };
+        let propre = propre.filter(|&s| self.sc.get_resolved_references(s).next().is_some());
+        self.fonction(nom, f.scope_id.get().unwrap(), &f.params, &f.body.as_ref().ok_or("sans corps")?.statements, None, false, propre, f.span, (f.generator, f.r#async), d)
+    }
+
+    // ---- instructions ----
+    fn instr(&mut self, s: &'a Statement<'a>) -> E {
+        let sauve = self.h().libre;
+        let r = self.instr_(s);
+        // Les variables déclarées dans ce bloc gardent leur registre.
+        if !matches!(s, Statement::VariableDeclaration(_)) {
+            self.h().libre = sauve;
+        }
+        r
+    }
+    fn instr_(&mut self, s: &'a Statement<'a>) -> E {
+        let etiq = self.etiquette.take();
+        match s {
+            Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_) | Statement::DebuggerStatement(_) => {}
+            Statement::ExpressionStatement(e) => {
+                self.effet(&e.expression)?;
+            }
+            Statement::VariableDeclaration(v) => self.variables(v)?,
+            Statement::BlockStatement(b) => {
+                let o = self.declarer(b.scope_id.get(), &[]);
+                self.corps(&b.body)?;
+                self.fermer(o);
+            }
+            Statement::IfStatement(i) => {
+                let faux = self.condition(&i.test, false)?;
+                self.instr(&i.consequent)?;
+                if let Some(a) = &i.alternate {
+                    let j = self.emet(Op::Saut, 0, 0, 0);
+                    self.poser(faux)?;
+                    self.instr(a)?;
+                    self.poser(vec![j])?;
+                } else {
+                    self.poser(faux)?;
+                }
+            }
+            Statement::ReturnStatement(r) => match &r.argument {
+                Some(e) => {
+                    let mut r = self.expr(e)?;
+                    if !self.h().finals.is_empty() {
+                        let t = self.reg();
+                        self.emet(Op::Copie, t, r, 0);
+                        r = t;
+                        self.finaliser(0)?;
+                    }
+                    self.rendre(Some(r));
+                }
+                None => {
+                    self.finaliser(0)?;
+                    self.rendre(None);
+                }
+            },
+            Statement::ForStatement(f) => {
+                let o = self.declarer(f.scope_id.get(), &[]);
+                match &f.init {
+                    Some(ForStatementInit::VariableDeclaration(v)) => self.variables(v)?,
+                    Some(e) => {
+                        self.effet(e.to_expression())?;
+                    }
+                    None => {}
+                }
+                let sauve = self.h().libre;
+                let mut fin = match &f.test {
+                    Some(t) => self.condition(t, false)?,
+                    None => vec![],
+                };
+                self.entrer(etiq, true);
+                let debut = self.ici();
+                self.instr(&f.body)?;
+                let b = self.h().boucles.pop().unwrap();
+                self.poser(b.reprises)?;
+                if o {
+                    self.emet(Op::CopierCtx, 0, 0, 0);
+                }
+                if let Some(u) = &f.update {
+                    self.effet(u)?;
+                }
+                self.h().libre = sauve;
+                // Test répété en bas : un seul saut par tour.
+                match &f.test {
+                    Some(t) => {
+                        let l = self.condition(t, true)?;
+                        l.into_iter().try_for_each(|i| self.viser(i, debut))?;
+                    }
+                    None => {
+                        let j = self.emet(Op::Saut, 0, 0, 0);
+                        self.viser(j, debut)?;
+                    }
+                }
+                fin.extend(b.sorties);
+                self.poser(fin)?;
+                self.fermer(o);
+            }
+            Statement::WhileStatement(w) => {
+                let fin = self.condition(&w.test, false)?;
+                self.entrer(etiq, true);
+                let debut = self.ici();
+                self.instr(&w.body)?;
+                let b = self.h().boucles.pop().unwrap();
+                self.poser(b.reprises)?;
+                let l = self.condition(&w.test, true)?;
+                l.into_iter().try_for_each(|i| self.viser(i, debut))?;
+                self.poser(fin)?;
+                self.poser(b.sorties)?;
+            }
+            Statement::DoWhileStatement(w) => {
+                self.entrer(etiq, true);
+                let debut = self.ici();
+                self.instr(&w.body)?;
+                let b = self.h().boucles.pop().unwrap();
+                self.poser(b.reprises)?;
+                let l = self.condition(&w.test, true)?;
+                l.into_iter().try_for_each(|i| self.viser(i, debut))?;
+                self.poser(b.sorties)?;
+            }
+            Statement::ForInStatement(f) => self.pour(etiq, &f.left, &f.right, &f.body, f.scope_id.get(), Op::ClesDebut, Op::ClesSuite)?,
+            Statement::ForOfStatement(f) => {
+                let (d, s) = if f.r#await { (Op::IterAsync, Op::IterAsyncSuite) } else { (Op::IterDebut, Op::IterSuite) };
+                self.pour(etiq, &f.left, &f.right, &f.body, f.scope_id.get(), d, s)?
+            }
+            Statement::ClassDeclaration(c) => {
+                let i = c.id.as_ref().unwrap();
+                let r = self.classe(c, i.name.as_str())?;
+                let l = self.lieux[&i.symbol_id.get().unwrap()];
+                self.ecrire(l, r);
+            }
+            Statement::WithStatement(w) => {
+                let o = self.expr(&w.object)?;
+                self.emet32(Op::OuvrirCtx, 0, 1);
+                self.h().ctx += 1;
+                let l = Lieu::Ctx(self.h().ctx, 0);
+                self.ecrire(l, o);
+                self.avec.push((l, w.scope_id.get().unwrap()));
+                self.instr(&w.body)?;
+                self.avec.pop();
+                self.h().ctx -= 1;
+                self.emet(Op::FermerCtx, 1, 0, 0);
+            }
+            Statement::BreakStatement(b) => self.sortir(b.label.as_ref().map(|l| l.name.as_str()), false)?,
+            Statement::ContinueStatement(b) => self.sortir(b.label.as_ref().map(|l| l.name.as_str()), true)?,
+            Statement::LabeledStatement(l) => {
+                let n = l.label.name.to_string();
+                if matches!(l.body, Statement::ForStatement(_) | Statement::WhileStatement(_) | Statement::DoWhileStatement(_) | Statement::ForInStatement(_) | Statement::ForOfStatement(_)) {
+                    self.etiquette = Some(n);
+                    self.instr_(&l.body)?;
+                } else {
+                    self.entrer(Some(n), false);
+                    self.instr(&l.body)?;
+                    let b = self.h().boucles.pop().unwrap();
+                    self.poser(b.sorties)?;
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                let v = self.expr(&s.discriminant)?;
+                let o = self.declarer(s.scope_id.get(), &[]);
+                let mut l = vec![];
+                let constant = |e: &Expression| immediat(e).is_some() || est_indef(e) || matches!(e, Expression::NullLiteral(_) | Expression::StringLiteral(_));
+                let aiguille = (s.cases.len() > 3 && s.cases.iter().all(|c| c.test.as_ref().is_none_or(constant))).then(|| self.emet(Op::Aiguille, v, 0, 0));
+                for c in &s.cases {
+                    if let Some(t) = &c.test {
+                        let sauve = self.h().libre;
+                        l.push(Some(match immediat(t) {
+                            Some(x) => self.emet(Op::SautSegI, v, x, 0),
+                            None if est_indef(t) => self.emet(Op::SautIndef, v, 0, 0),
+                            None if matches!(t, Expression::NullLiteral(_)) => self.emet(Op::SautNul, v, 0, 0),
+                            None => {
+                                let r = self.expr(t)?;
+                                self.emet(Op::SautSeg, v, r, 0)
+                            }
+                        }));
+                        self.h().libre = sauve;
+                    } else {
+                        l.push(None);
+                    }
+                }
+                let defaut = self.emet(Op::Saut, 0, 0, 0);
+                if let Some(i) = aiguille {
+                    let n = u16::try_from(defaut - i - 1).map_err(|_| "fonction trop longue")?;
+                    self.h().f.ins[i] = ins(Op::Aiguille, v, 0, n);
+                }
+                let mut a_defaut = false;
+                self.entrer(etiq, false);
+                self.h().boucles.last_mut().unwrap().etiquette.get_or_insert_with(String::new);
+                for (c, j) in s.cases.iter().zip(l) {
+                    let la = self.ici();
+                    self.viser(j.unwrap_or(defaut), la)?;
+                    a_defaut |= j.is_none();
+                    self.corps(&c.consequent)?;
+                }
+                if !a_defaut {
+                    self.poser(vec![defaut])?;
+                }
+                let b = self.h().boucles.pop().unwrap();
+                self.poser(b.sorties)?;
+                self.fermer(o);
+            }
+            Statement::ThrowStatement(t) => {
+                let r = self.expr(&t.argument)?;
+                self.emet(Op::Lever, r, 0, 0);
+            }
+            Statement::TryStatement(t) => {
+                let Some(fin) = &t.finalizer else { return self.essai(t) };
+                // Exception : le bloc final, puis on relance. Autres sorties : voir `finaliser`.
+                let e = self.emet(Op::Essayer, 0, 0, 0);
+                let c = self.h();
+                let (ctx, essais) = (c.ctx, c.essais);
+                c.essais += 1;
+                c.finals.push(Final { bloc: Some(fin), iter: 0, ctx, essais });
+                if t.handler.is_some() {
+                    self.essai(t)?;
+                } else {
+                    let o = self.declarer(t.block.scope_id.get(), &[]);
+                    self.corps(&t.block.body)?;
+                    self.fermer(o);
+                }
+                self.h().finals.pop();
+                self.h().essais -= 1;
+                self.emet(Op::FinEssai, 1, 0, 0);
+                self.bloc_final(fin)?;
+                let j = self.emet(Op::Saut, 0, 0, 0);
+                self.poser(vec![e])?;
+                let r = self.reg();
+                self.emet(Op::Attrape, r, 0, 0);
+                self.bloc_final(fin)?;
+                self.emet(Op::Lever, r, 0, 0);
+                self.poser(vec![j])?;
+            }
+            _ => return Err("instruction".into()),
+        }
+        Ok(())
+    }
+    fn essai(&mut self, t: &'a TryStatement<'a>) -> E {
+        let h = t.handler.as_ref().unwrap();
+        let e = self.emet(Op::Essayer, 0, 0, 0);
+        self.h().essais += 1;
+        let o = self.declarer(t.block.scope_id.get(), &[]);
+        self.corps(&t.block.body)?;
+        self.fermer(o);
+        self.h().essais -= 1;
+        self.emet(Op::FinEssai, 1, 0, 0);
+        let j = self.emet(Op::Saut, 0, 0, 0);
+        self.poser(vec![e])?;
+        let r = self.attrape();
+        let o = self.declarer(h.scope_id.get(), &[]);
+        if let Some(p) = &h.param {
+            self.motif(&p.pattern, r)?;
+        }
+        let o2 = self.declarer(h.body.scope_id.get(), &[]);
+        self.corps(&h.body.body)?;
+        self.fermer(o2);
+        self.fermer(o);
+        self.poser(vec![j])
+    }
+    fn bloc_final(&mut self, b: &'a BlockStatement<'a>) -> E {
+        // Chaque copie replace ses propres variables.
+        let lieux = self.lieux.clone();
+        let sauve = self.h().libre;
+        let o = self.declarer(b.scope_id.get(), &[]);
+        self.corps(&b.body)?;
+        self.fermer(o);
+        self.h().libre = sauve;
+        self.lieux = lieux;
+        Ok(())
+    }
+    /// Avant une sortie anticipée : exécute les blocs finaux au-delà de `jusque`, du plus interne au plus externe.
+    fn finaliser(&mut self, jusque: usize) -> E {
+        let c = self.h();
+        let (ctx, essais, finals) = (c.ctx, c.essais, c.finals.clone());
+        for i in (jusque..finals.len()).rev() {
+            let f = finals[i];
+            let (dc, de) = (self.h().ctx - f.ctx, self.h().essais - f.essais);
+            if dc > 0 {
+                self.emet(Op::FermerCtx, dc, 0, 0);
+            }
+            if de > 0 {
+                self.emet(Op::FinEssai, de, 0, 0);
+            }
+            let c = self.h();
+            c.ctx = f.ctx;
+            c.essais = f.essais;
+            c.finals.truncate(i);
+            match f.bloc {
+                Some(b) => self.bloc_final(b)?,
+                None => {
+                    self.emet(Op::IterFermer, f.iter, 0, 0);
+                }
+            }
+        }
+        // La suite du code, elle, reste à l'intérieur ; `sortir` complète d'après ces niveaux.
+        self.restes = (self.h().ctx, self.h().essais);
+        let c = self.h();
+        c.ctx = ctx;
+        c.essais = essais;
+        c.finals = finals;
+        Ok(())
+    }
+    fn entrer(&mut self, etiquette: Option<String>, boucle: bool) {
+        let c = self.h();
+        let (ctx, essais, finals) = (c.ctx, c.essais, c.finals.len());
+        c.boucles.push(Boucle { etiquette, sorties: vec![], reprises: vec![], boucle, ctx, essais, finals });
+    }
+    fn sortir(&mut self, nom: Option<&str>, reprise: bool) -> E {
+        let c = self.h();
+        // `switch` porte l'étiquette vide : cible d'un `break` nu, jamais d'un `continue`.
+        let i = c.boucles.iter().rposition(|b| match nom {
+            Some(n) => b.etiquette.as_deref() == Some(n),
+            None => b.boucle || (!reprise && b.etiquette.as_deref() == Some("")),
+        });
+        let i = i.ok_or("cible de saut")?;
+        let (bc, be, bf) = (c.boucles[i].ctx, c.boucles[i].essais, c.boucles[i].finals);
+        self.finaliser(bf)?;
+        let (dc, de) = (self.restes.0 - bc, self.restes.1 - be);
+        if dc > 0 {
+            self.emet(Op::FermerCtx, dc, 0, 0);
+        }
+        if de > 0 {
+            self.emet(Op::FinEssai, de, 0, 0);
+        }
+        let j = self.emet(Op::Saut, 0, 0, 0);
+        let b = &mut self.h().boucles[i];
+        if reprise { b.reprises.push(j) } else { b.sorties.push(j) }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pour(&mut self, etiq: Option<String>, g: &'a ForStatementLeft<'a>, d: &'a Expression<'a>, corps: &'a Statement<'a>, sc: Option<ScopeId>, debut: Op, suite: Op) -> E {
+        let o = self.expr(d)?;
+        let it = self.reg();
+        self.reg();
+        self.reg();
+        self.reg();
+        self.emet(debut, it, o, 0);
+        // `for…of` : une sortie anticipée ferme l'itérateur.
+        let ferme = debut != Op::ClesDebut;
+        let mut e = 0;
+        if ferme {
+            e = self.emet(Op::Essayer, 0, 0, 0);
+            let c = self.h();
+            let (ctx, essais) = (c.ctx, c.essais);
+            c.essais += 1;
+            c.finals.push(Final { bloc: None, iter: it, ctx, essais });
+        }
+        self.entrer(etiq, true);
+        let la = self.ici();
+        let v = self.reg();
+        let j = if suite == Op::IterAsyncSuite {
+            self.emet(suite, v, it, 0);
+            self.attendre(v, v);
+            let t = self.reg();
+            self.lire_membre(t, v, &Cle::Nom("done".into()))?;
+            self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+            let j = self.emet(Op::SautV, t, 0, 0);
+            // Un itérateur ordinaire peut rendre des promesses.
+            let s = self.emet(Op::SautF, it + 2, 0, 0);
+            self.attendre(v, v);
+            self.poser(vec![s])?;
+            j
+        } else {
+            self.emet(suite, v, it, 0)
+        };
+        let ouvert = self.declarer(sc, &[]);
+        match g {
+            ForStatementLeft::VariableDeclaration(x) => self.motif(&x.declarations[0].id, v)?,
+            g => self.affecter_cible(g.to_assignment_target(), v)?,
+        }
+        self.instr(corps)?;
+        let b = self.h().boucles.pop().unwrap();
+        // `continue` a déjà refermé les contextes ouverts depuis l'entrée.
+        self.fermer(ouvert);
+        self.poser(b.reprises)?;
+        let s = self.emet(Op::Saut, 0, 0, 0);
+        self.viser(s, la)?;
+        if !ferme {
+            self.poser(vec![j])?;
+            return self.poser(b.sorties);
+        }
+        self.h().finals.pop();
+        self.h().essais -= 1;
+        let mut fin = vec![];
+        if !b.sorties.is_empty() {
+            self.poser(b.sorties)?;
+            self.emet(Op::FinEssai, 1, 0, 0);
+            self.emet(Op::IterFermer, it, 0, 0);
+            fin.push(self.emet(Op::Saut, 0, 0, 0));
+        }
+        self.poser(vec![j])?;
+        self.emet(Op::FinEssai, 1, 0, 0);
+        fin.push(self.emet(Op::Saut, 0, 0, 0));
+        self.poser(vec![e])?;
+        let r = self.reg();
+        self.emet(Op::Attrape, r, 0, 0);
+        self.emet(Op::IterFermer, it, 0, 1);
+        self.emet(Op::Lever, r, 0, 0);
+        self.poser(fin)
+    }
+    fn variables(&mut self, v: &'a VariableDeclaration<'a>) -> E {
+        for d in &v.declarations {
+            let sauve = self.h().libre;
+            match (&d.id, &d.init) {
+                (BindingPattern::BindingIdentifier(b), Some(e)) => {
+                    let l = self.lieux[&b.symbol_id.get().unwrap()];
+                    self.nommer(e, &b.name, match l { Lieu::Reg(r) if !self.tot.contains(&b.symbol_id.get().unwrap()) => Some(r), _ => None }).map(|r| self.ecrire(l, r))?;
+                }
+                (BindingPattern::BindingIdentifier(b), None) => {
+                    if !v.kind.is_var() {
+                        let l = self.lieux[&b.symbol_id.get().unwrap()];
+                        let r = self.imm(None, INDEF);
+                        self.ecrire(l, r);
+                    }
+                }
+                (p, Some(e)) => {
+                    let r = self.expr(e)?;
+                    self.motif(p, r)?;
+                }
+                _ => return Err("déclaration".into()),
+            }
+            self.h().libre = sauve;
+        }
+        Ok(())
+    }
+    /// Évalue `e` en donnant `nom` à une fonction anonyme.
+    fn nommer(&mut self, e: &'a Expression<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
+        match e {
+            Expression::FunctionExpression(f) if f.id.is_none() => self.fn_expr(f, nom, d),
+            Expression::ArrowFunctionExpression(f) => self.fleche(f, nom, d),
+            Expression::ClassExpression(c) if c.id.is_none() => self.classe(c, nom),
+            // La destination peut servir dans `e` : ne l'écrire qu'à la fin.
+            _ => match d {
+                Some(d) => {
+                    self.vers(e, d)?;
+                    Ok(d)
+                }
+                None => self.expr(e),
+            },
+        }
+    }
+    fn motif(&mut self, p: &'a BindingPattern<'a>, r: Rg) -> E {
+        match p {
+            BindingPattern::BindingIdentifier(b) => {
+                let l = self.lieux[&b.symbol_id.get().unwrap()];
+                self.ecrire(l, r);
+            }
+            BindingPattern::ObjectPattern(o) => {
+                if o.properties.is_empty() {
+                    let v = self.texte(None, "");
+                    self.emet(Op::LireEl, v, r, v);
+                }
+                let reste = o.rest.as_ref().map(|x| (x, self.cles_reste(r, o.properties.len())));
+                for (i, q) in o.properties.iter().enumerate() {
+                    let sauve = self.h().libre;
+                    let v = self.reg();
+                    self.lire_cle(&q.key, r, v, reste.as_ref().map(|x| x.1 + 1 + i as u16))?;
+                    self.motif(&q.value, v)?;
+                    self.h().libre = sauve;
+                }
+                if let Some((x, b)) = reste {
+                    let v = self.reg();
+                    self.emet(Op::ResteObj, v, b, o.properties.len() as u16);
+                    self.motif(&x.argument, v)?;
+                }
+            }
+            BindingPattern::ArrayPattern(a) => {
+                let it = self.iterer(r);
+                for q in a.elements.iter() {
+                    let sauve = self.h().libre;
+                    let v = self.suivant(it)?;
+                    if let Some(q) = q.as_binding_pattern() {
+                        self.motif(q, v)?;
+                    }
+                    self.h().libre = sauve;
+                }
+                if let Some(x) = &a.rest {
+                    let v = self.reg();
+                    self.emet(Op::IterReste, v, it, 0);
+                    self.motif(&x.argument, v)?;
+                } else {
+                    self.emet(Op::IterFermer, it, 0, 0);
+                }
+            }
+            BindingPattern::AssignmentPattern(a) => {
+                let t = self.reg();
+                self.emet(Op::Copie, t, r, 0);
+                let j = self.emet(Op::SautPasIndef, t, 0, 0);
+                match &a.left {
+                    BindingPattern::BindingIdentifier(b) => self.nommer_vers(&a.right, &b.name, t)?,
+                    _ => self.vers(&a.right, t)?,
+                }
+                self.poser(vec![j])?;
+                self.motif(&a.left, t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registres consécutifs pour `ResteObj` : l'objet, puis les clés déjà prises.
+    fn cles_reste(&mut self, r: Rg, n: usize) -> Rg {
+        let b = self.reg();
+        self.emet(Op::Copie, b, r, 0);
+        (0..n).for_each(|_| {
+            self.reg();
+        });
+        b
+    }
+    /// v ← r[clé] ; `note` : registre qui retient la clé.
+    fn lire_cle(&mut self, k: &'a PropertyKey<'a>, r: Rg, v: Rg, note: Option<Rg>) -> E {
+        match nom_cle(k).filter(|n| !chiffre(n)) {
+            Some(n) => {
+                if let Some(x) = note {
+                    self.texte(Some(x), &n);
+                }
+                self.lire_membre(v, r, &Cle::Nom(n))
+            }
+            None => {
+                let x = match nom_cle(k) {
+                    Some(n) => self.texte(None, &n),
+                    None => self.expr(k.to_expression())?,
+                };
+                let x = if let Some(n) = note {
+                    self.emet(Op::Cle, n, x, 0);
+                    n
+                } else {
+                    x
+                };
+                self.emet(Op::LireEl, v, r, x);
+                Ok(())
+            }
+        }
+    }
+    fn iterer(&mut self, r: Rg) -> Rg {
+        let it = self.reg();
+        self.reg();
+        self.reg();
+        self.emet(Op::IterDebut, it, r, 0);
+        it
+    }
+    /// Valeur suivante, undefined après la fin.
+    fn suivant(&mut self, it: Rg) -> E<Rg> {
+        let v = self.imm(None, INDEF);
+        let j = self.emet(Op::IterSuite, v, it, 0);
+        self.poser(vec![j])?;
+        Ok(v)
+    }
+    /// `[a, b.c = 1, ...d] = r`, `({a, b: c} = r)`
+    fn affecter_motif(&mut self, c: &'a AssignmentTarget<'a>, r: Rg) -> E {
+        match c {
+            AssignmentTarget::ArrayAssignmentTarget(a) => {
+                let it = self.iterer(r);
+                for q in a.elements.iter() {
+                    let sauve = self.h().libre;
+                    let v = self.suivant(it)?;
+                    if let Some(q) = q.as_assignment_target_maybe_default() {
+                        self.affecter_defaut(q, v)?;
+                    }
+                    self.h().libre = sauve;
+                }
+                if let Some(x) = &a.rest {
+                    let v = self.reg();
+                    self.emet(Op::IterReste, v, it, 0);
+                    self.affecter_cible(&x.target, v)?;
+                } else {
+                    self.emet(Op::IterFermer, it, 0, 0);
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(o) => {
+                let reste = o.rest.as_ref().map(|x| (x, self.cles_reste(r, o.properties.len())));
+                for (i, q) in o.properties.iter().enumerate() {
+                    let sauve = self.h().libre;
+                    let v = self.reg();
+                    let note = reste.as_ref().map(|x| x.1 + 1 + i as u16);
+                    match q {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let n = p.binding.name.to_string();
+                            if let Some(x) = note {
+                                self.texte(Some(x), &n);
+                            }
+                            self.lire_membre(v, r, &Cle::Nom(n))?;
+                            if let Some(e) = &p.init {
+                                let j = self.emet(Op::SautPasIndef, v, 0, 0);
+                                self.nommer_vers(e, &p.binding.name, v)?;
+                                self.poser(vec![j])?;
+                            }
+                            let l = self.lieu(&p.binding)?;
+                            self.affecter_nom(&p.binding, l, v);
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            self.lire_cle(&p.name, r, v, note)?;
+                            self.affecter_defaut(&p.binding, v)?;
+                        }
+                    }
+                    self.h().libre = sauve;
+                }
+                if let Some((x, b)) = reste {
+                    let v = self.reg();
+                    self.emet(Op::ResteObj, v, b, o.properties.len() as u16);
+                    self.affecter_cible(&x.target, v)?;
+                }
+            }
+            _ => return Err("cible d'affectation".into()),
+        }
+        Ok(())
+    }
+    fn affecter_defaut(&mut self, c: &'a AssignmentTargetMaybeDefault<'a>, v: Rg) -> E {
+        if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) = c {
+            let j = self.emet(Op::SautPasIndef, v, 0, 0);
+            match &d.binding {
+                AssignmentTarget::AssignmentTargetIdentifier(i) => self.nommer_vers(&d.init, &i.name, v)?,
+                _ => self.vers(&d.init, v)?,
+            }
+            self.poser(vec![j])?;
+            return self.affecter_cible(&d.binding, v);
+        }
+        self.affecter_cible(c.to_assignment_target(), v)
+    }
+    fn nommer_vers(&mut self, e: &'a Expression<'a>, nom: &str, d: Rg) -> E {
+        let sauve = self.h().libre;
+        let r = self.nommer(e, nom, Some(d))?;
+        self.copie(r, Some(d));
+        self.h().libre = sauve;
+        Ok(())
+    }
+    /// Affectation à une variable ; une constante lève.
+    fn affecter_nom(&mut self, i: &IdentifierReference, l: Lieu, r: Rg) {
+        let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
+        if s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
+            self.emet(Op::ConstErreur, 0, 0, 0);
+        } else {
+            if let (None, Lieu::Global(n)) = (s, l) {
+                if self.c.last().is_some_and(|c| c.f.drapeaux & F_LAXE == 0) {
+                    self.emet32(Op::VerifGlobal, 0, n);
+                }
+            }
+            self.ecrire(l, r);
+        }
+    }
+
+    // ---- classes ----
+    fn prive(&self, n: &str) -> E<String> {
+        let c = self.classes.iter().rev().find(|c| c.1.iter().any(|x| x == n)).ok_or("nom privé inconnu")?;
+        Ok(format!("\0#{n}@{}", c.0))
+    }
+    /// Clé d'un membre de classe ou d'objet, dans un registre.
+    fn cle_membre(&mut self, k: &'a PropertyKey<'a>) -> E<Rg> {
+        if let PropertyKey::PrivateIdentifier(p) = k {
+            let n = self.prive(&p.name)?;
+            return Ok(self.texte(None, &n));
+        }
+        match nom_cle(k) {
+            Some(n) => Ok(self.texte(None, &n)),
+            None => {
+                let r = self.reg();
+                self.vers(k.to_expression(), r)?;
+                self.emet(Op::Cle, r, r, 0);
+                Ok(r)
+            }
+        }
+    }
+    /// Fonction sans texte source propre : champs de classe, constructeur implicite.
+    fn interne(&mut self, nom: &str, span: oxc_span::Span, drapeaux: u32, f: impl FnOnce(&mut Self) -> E) -> E<Rg> {
+        let num = self.p.fonctions.len();
+        self.p.fonctions.push(vide(nom, (span.start, span.end)));
+        let ctx = self.h().ctx;
+        self.ouvrir(nom, 0, ctx, (span.start, span.end));
+        self.h().f.drapeaux = drapeaux;
+        let chaines = std::mem::take(&mut self.chaines);
+        let r = f(self);
+        self.chaines = chaines;
+        self.emet(Op::RendreIndef, 0, 0, 0);
+        let c = self.c.pop().unwrap();
+        r?;
+        self.p.fonctions[num] = c.f;
+        let d = self.reg();
+        let k = self.constante(Constante::Fonction(num));
+        self.emet32(Op::Fermeture, d, k);
+        Ok(d)
+    }
+    fn classe(&mut self, c: &'a Class<'a>, nom: &str) -> E<Rg> {
+        let mut prives = vec![];
+        for m in &c.body.body {
+            if let Some(PropertyKey::PrivateIdentifier(p)) = m.property_key() {
+                prives.push(p.name.to_string());
+            }
+        }
+        // Le résultat reste après la fermeture du contexte de la classe.
+        let res = self.reg();
+        let parent = self.reg();
+        if let Some(s) = c.heritage.as_ref().map(|h| &h.expression) {
+            self.vers(s, parent)?;
+        }
+        let ouvert = self.declarer(c.scope_id.get(), &[]);
+        self.classes.push((c.span.start + self.decalage, prives));
+        let f = self.reg();
+        let proto = self.reg();
+        let derive = c.heritage.is_some();
+        let est_champ = |m: &&'a ClassElement<'a>, st: bool| match m {
+            ClassElement::PropertyDefinition(p) => p.r#static == st,
+            ClassElement::StaticBlock(_) => st,
+            _ => false,
+        };
+        let champs = c.body.body.iter().any(|m| est_champ(&m, false));
+        let dr = F_CLASSE | if derive { F_DERIVE } else { 0 };
+        let ctor = c.body.body.iter().find_map(|m| match m {
+            ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() => Some(m),
+            _ => None,
+        });
+        let r = match ctor {
+            Some(m) => {
+                self.extra = dr;
+                self.champs = champs && !derive;
+                self.fn_expr(&m.value, nom, Some(f))?
+            }
+            None => self.interne(nom, c.span, dr | if derive { F_RESTE } else { 0 }, |s| {
+                if derive {
+                    s.h().f.params = 1;
+                    s.h().f.registres = 2;
+                    s.h().libre = 2;
+                    s.emet(Op::Reste, 1, 0, 0);
+                    let b = s.reg();
+                    s.reg();
+                    let l = s.reg();
+                    s.emet(Op::Copie, l, 1, 0);
+                    s.emet(Op::SuperAppel, 0, b, 0);
+                }
+                if champs {
+                    s.emet(Op::Champs, 0, 0, 0);
+                }
+                Ok(())
+            })?,
+        };
+        self.copie(r, Some(f));
+        self.emet(Op::Classe, f, parent, derive as u16);
+        if let Some(s) = c.id.as_ref().and_then(|i| i.symbol_id.get()) {
+            // Le nom de la classe est lisible par ses méthodes.
+            if let (Some(&l), true) = (self.lieux.get(&s), self.sc.symbol_scope_id(s) == c.scope_id.get().unwrap_or(self.sc.root_scope_id())) {
+                self.ecrire(l, f);
+            } else if let Some(&l) = self.lieux.get(&s).filter(|_| c.is_declaration()) {
+                self.ecrire(l, f);
+            }
+        }
+        // Clés calculées des champs : évaluées une fois, gardées dans un contexte.
+        let calcules: Vec<&'a PropertyDefinition<'a>> = c.body.body.iter().filter_map(|m| match m {
+            ClassElement::PropertyDefinition(p) if nom_cle(&p.key).is_none() => Some(&**p),
+            _ => None,
+        }).collect();
+        if !calcules.is_empty() {
+            self.emet32(Op::OuvrirCtx, 0, calcules.len() as u32);
+            self.h().ctx += 1;
+        }
+        let nctx = self.h().ctx;
+        let rang = |p: &PropertyDefinition<'a>| calcules.iter().position(|x| std::ptr::eq(*x, p)).map(|i| Lieu::Ctx(nctx, i as u16));
+        for m in &c.body.body {
+            let sauve = self.h().libre;
+            match m {
+                ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor => {
+                    if m.value.body.is_none() {
+                        continue;
+                    }
+                    let k = self.cle_membre(&m.key)?;
+                    let n = nom_cle(&m.key).unwrap_or_default();
+                    self.extra = F_METHODE;
+                    let v = self.fn_expr(&m.value, &n, None)?;
+                    let op = match m.kind {
+                        MethodDefinitionKind::Get => Op::DefGet,
+                        MethodDefinitionKind::Set => Op::DefSet,
+                        _ => Op::DefMethode,
+                    };
+                    self.emet(op, if m.r#static { f } else { proto }, k, v);
+                }
+                ClassElement::PropertyDefinition(p) => {
+                    if let Some(l) = rang(p) {
+                        let k = self.cle_membre(&p.key)?;
+                        self.ecrire(l, k);
+                    }
+                }
+                ClassElement::AccessorProperty(_) => return Err("accessor".into()),
+                _ => {}
+            }
+            self.h().libre = sauve;
+        }
+        for st in [false, true] {
+            if !c.body.body.iter().any(|m| est_champ(&m, st)) {
+                continue;
+            }
+            let x = self.interne("", c.span, F_METHODE, |s| {
+                for m in c.body.body.iter().filter(|m| est_champ(m, st)) {
+                    let sauve = s.h().libre;
+                    match m {
+                        ClassElement::PropertyDefinition(p) => {
+                            let nom = match &p.key {
+                                PropertyKey::PrivateIdentifier(q) => Some(s.prive(&q.name)?),
+                                k => nom_cle(k).filter(|n| !chiffre(n)),
+                            };
+                            let v = match &p.value {
+                                Some(e) => s.nommer(e, nom.as_deref().unwrap_or("").trim_start_matches('\0').split('@').next().unwrap(), None)?,
+                                None => s.imm(None, INDEF),
+                            };
+                            match (nom, rang(p)) {
+                                (Some(n), _) => {
+                                    let c = s.cache(&n)?;
+                                    s.emet(Op::Definir, 0, v, c);
+                                }
+                                (_, Some(l)) => {
+                                    let k = s.lire(l, None);
+                                    s.emet(Op::DefinirEl, 0, k, v);
+                                }
+                                _ => {
+                                    let k = s.cle_membre(&p.key)?;
+                                    s.emet(Op::DefinirEl, 0, k, v);
+                                }
+                            }
+                        }
+                        ClassElement::StaticBlock(b) => {
+                            let o = s.declarer(b.scope_id.get(), &[]);
+                            s.corps(&b.body)?;
+                            s.fermer(o);
+                        }
+                        _ => {}
+                    }
+                    s.h().libre = sauve;
+                }
+                Ok(())
+            })?;
+            if !st {
+                self.emet(Op::PoserChamps, x, proto, 0);
+            } else {
+                // Exécutée une fois, `this` étant la classe.
+                let b = self.reg();
+                let t = self.reg();
+                self.emet(Op::Copie, b, x, 0);
+                self.emet(Op::Copie, t, f, 0);
+                self.emet(Op::Appel, x, b, 0);
+            }
+        }
+        if !calcules.is_empty() {
+            self.emet(Op::FermerCtx, 1, 0, 0);
+            self.h().ctx -= 1;
+        }
+        self.classes.pop();
+        self.emet(Op::Copie, res, f, 0);
+        self.fermer(ouvert);
+        self.h().libre = res + 1;
+        Ok(res)
+    }
+
+    // ---- conditions ----
+    /// Émet le test ; rend les sauts pris quand le résultat vaut `si`. Sinon, on continue.
+    fn condition(&mut self, e: &'a Expression<'a>, si: bool) -> E<Vec<usize>> {
+        let sauve = self.h().libre;
+        let r = self.condition_(e, si);
+        self.h().libre = sauve;
+        r
+    }
+    fn condition_(&mut self, e: &'a Expression<'a>, si: bool) -> E<Vec<usize>> {
+        match e {
+            Expression::ParenthesizedExpression(p) => return self.condition(&p.expression, si),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => return self.condition(&u.argument, !si),
+            Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
+                // `a && b` faux dès que a est faux ; `a || b` vrai dès que a est vrai.
+                let court = l.operator == LogicalOperator::Or;
+                if court == si {
+                    let mut a = self.condition(&l.left, si)?;
+                    a.extend(self.condition(&l.right, si)?);
+                    return Ok(a);
+                }
+                let a = self.condition(&l.left, court)?;
+                let b = self.condition(&l.right, si)?;
+                self.poser(a)?;
+                return Ok(b);
+            }
+            Expression::SequenceExpression(s) => {
+                let (d, l) = s.expressions.split_last().unwrap();
+                for x in l {
+                    self.effet(x)?;
+                }
+                return self.condition(d, si);
+            }
+            Expression::BinaryExpression(b) => {
+                use BinaryOperator::*;
+                let (eg, strict) = match b.operator {
+                    StrictEquality => (true, true),
+                    StrictInequality => (false, true),
+                    Equality => (true, false),
+                    Inequality => (false, false),
+                    LessThan | LessEqualThan | GreaterThan | GreaterEqualThan => {
+                        let (x, y) = self.paire(&b.left, &b.right)?;
+                        let op = match (b.operator, si) {
+                            (LessThan, true) => Op::SautLt,
+                            (LessThan, _) => Op::SautPasLt,
+                            (LessEqualThan, true) => Op::SautLe,
+                            (LessEqualThan, _) => Op::SautPasLe,
+                            (GreaterThan, true) => Op::SautGt,
+                            (GreaterThan, _) => Op::SautPasGt,
+                            (_, true) => Op::SautGe,
+                            _ => Op::SautPasGe,
+                        };
+                        return Ok(vec![self.emet(op, x, y, 0)]);
+                    }
+                    _ => return self.par_valeur(e, si),
+                };
+                let pris = eg == si;
+                for (x, y) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                    if matches!(x, Expression::NullLiteral(_)) {
+                        let r = self.expr(y)?;
+                        let op = match (strict, pris) {
+                            (true, true) => Op::SautNul,
+                            (true, _) => Op::SautPasNul,
+                            (_, true) => Op::SautRien,
+                            _ => Op::SautPasRien,
+                        };
+                        return Ok(vec![self.emet(op, r, 0, 0)]);
+                    }
+                    if strict && est_indef(x) {
+                        let r = self.expr(y)?;
+                        return Ok(vec![self.emet(if pris { Op::SautIndef } else { Op::SautPasIndef }, r, 0, 0)]);
+                    }
+                    if let (Expression::StringLiteral(s), Expression::UnaryExpression(u)) = (x, y) {
+                        if let (UnaryOperator::Typeof, Some(t)) = (u.operator, TYPES.iter().position(|t| s.value == *t)) {
+                            if self.avec.is_empty() && !self.libre_globale(&u.argument) {
+                                let r = self.expr(&u.argument)?;
+                                return Ok(vec![self.emet(if pris { Op::SautType } else { Op::SautPasType }, r, t as u16, 0)]);
+                            }
+                        }
+                    }
+                }
+                if strict {
+                    for (x, y) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                        if let Some(v) = immediat(x) {
+                            let r = self.expr(y)?;
+                            return Ok(vec![self.emet(if pris { Op::SautSegI } else { Op::SautSneI }, r, v, 0)]);
+                        }
+                    }
+                }
+                let (x, y) = self.paire(&b.left, &b.right)?;
+                let op = match (strict, pris) {
+                    (true, true) => Op::SautSeg,
+                    (true, _) => Op::SautSne,
+                    (_, true) => Op::SautEg,
+                    _ => Op::SautNe,
+                };
+                return Ok(vec![self.emet(op, x, y, 0)]);
+            }
+            _ => {}
+        }
+        self.par_valeur(e, si)
+    }
+    fn par_valeur(&mut self, e: &'a Expression<'a>, si: bool) -> E<Vec<usize>> {
+        let r = self.expr(e)?;
+        Ok(vec![self.emet(if si { Op::SautV } else { Op::SautF }, r, 0, 0)])
+    }
+    fn libre_globale(&self, e: &Expression) -> bool {
+        self.avec.is_empty() && matches!(e, Expression::Identifier(i) if i.reference_id.get().is_none_or(|r| self.sc.get_reference(r).symbol_id().is_none()))
+    }
+
+    // ---- expressions ----
+    fn paire(&mut self, a: &'a Expression<'a>, b: &'a Expression<'a>) -> E<(Rg, Rg)> {
+        let mut x = self.expr(a)?;
+        if self.est_local(x) && affecte(b) {
+            let t = self.reg();
+            self.emet(Op::Copie, t, x, 0);
+            x = t;
+        }
+        Ok((x, self.expr(b)?))
+    }
+    fn local(&mut self, s: SymbolId, r: Rg) {
+        self.lieux.insert(s, Lieu::Reg(r));
+        let l = &mut self.h().locaux;
+        if l.len() <= r as usize {
+            l.resize(r as usize + 1, false)
+        }
+        l[r as usize] = true;
+    }
+    fn est_local(&self, r: Rg) -> bool {
+        let c = self.c.last().unwrap();
+        r <= c.f.params || c.locaux.get(r as usize).copied().unwrap_or(false)
+    }
+    /// Résultat dans un registre au choix (celui de la variable si c'en est une).
+    fn expr(&mut self, e: &'a Expression<'a>) -> E<Rg> {
+        self.val(e, None)
+    }
+    /// Résultat dans `d`, écrit en dernier.
+    fn vers(&mut self, e: &'a Expression<'a>, d: Rg) -> E {
+        let sauve = self.h().libre;
+        let r = self.val(e, Some(d))?;
+        if r != d {
+            self.emet(Op::Copie, d, r, 0);
+        }
+        self.h().libre = sauve;
+        Ok(())
+    }
+    /// Pour ses effets seulement.
+    fn effet(&mut self, e: &'a Expression<'a>) -> E {
+        let sauve = self.h().libre;
+        match e {
+            Expression::ParenthesizedExpression(p) => self.effet(&p.expression)?,
+            Expression::SequenceExpression(s) => s.expressions.iter().try_for_each(|x| self.effet(x))?,
+            Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
+                let j = self.condition(&l.left, l.operator == LogicalOperator::Or)?;
+                self.effet(&l.right)?;
+                self.poser(j)?;
+            }
+            Expression::ConditionalExpression(c) => {
+                let f = self.condition(&c.test, false)?;
+                self.effet(&c.consequent)?;
+                let j = self.emet(Op::Saut, 0, 0, 0);
+                self.poser(f)?;
+                self.effet(&c.alternate)?;
+                self.poser(vec![j])?;
+            }
+            Expression::UpdateExpression(u) => {
+                self.increment(u, true)?;
+            }
+            _ => {
+                self.expr(e)?;
+            }
+        }
+        self.h().libre = sauve;
+        Ok(())
+    }
+    fn increment(&mut self, u: &'a UpdateExpression<'a>, prefixe: bool) -> E<Rg> {
+        let n = if u.operator == UpdateOperator::Increment { 1i16 } else { -1 } as u16;
+        match &u.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(i) => {
+                let l = self.lieu(i)?;
+                self.controler(i, l);
+                let r = self.lire(l, None);
+                let mut avant = r;
+                if !prefixe {
+                    avant = self.reg();
+                    self.emet(Op::Num, avant, r, 0);
+                }
+                let d = if let Lieu::Reg(r) = l { r } else { self.reg() };
+                self.emet(Op::AddI, d, if prefixe { r } else { avant }, n);
+                self.affecter_nom(i, l, d);
+                Ok(if prefixe { d } else { avant })
+            }
+            c => {
+                let m = c.as_member_expression().ok_or("cible")?;
+                let (o, k) = self.membre(m)?;
+                let v = self.reg();
+                self.lire_membre(v, o, &k)?;
+                let avant = self.reg();
+                self.emet(Op::Num, avant, v, 0);
+                let d = self.reg();
+                self.emet(Op::AddI, d, avant, n);
+                self.ecrire_membre(o, &k, d)?;
+                Ok(if prefixe { d } else { avant })
+            }
+        }
+    }
+    fn facultatif(&mut self, oui: bool, r: Rg) -> E {
+        if oui {
+            let j = self.emet(Op::SautRien, r, 0, 0);
+            self.chaines.last_mut().ok_or("chaîne")?.push(j);
+        }
+        Ok(())
+    }
+    fn membre(&mut self, m: &'a MemberExpression<'a>) -> E<(Rg, Cle)> {
+        if matches!(m.object(), Expression::Super(_)) {
+            let k = match m {
+                MemberExpression::StaticMemberExpression(s) => self.texte(None, &s.property.name),
+                MemberExpression::ComputedMemberExpression(c) => self.expr(&c.expression)?,
+                _ => return Err("super.#x".into()),
+            };
+            return Ok((0, Cle::Super(k)));
+        }
+        match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                let o = self.expr(&s.object)?;
+                self.facultatif(s.optional, o)?;
+                Ok((o, Cle::Nom(s.property.name.to_string())))
+            }
+            MemberExpression::PrivateFieldExpression(p) => {
+                let o = self.expr(&p.object)?;
+                self.facultatif(p.optional, o)?;
+                Ok((o, Cle::Nom(self.prive(&p.field.name)?)))
+            }
+            MemberExpression::ComputedMemberExpression(c) if c.optional => {
+                let o = self.reg();
+                self.vers(&c.object, o)?;
+                self.facultatif(true, o)?;
+                Ok((o, Cle::Reg(self.expr(&c.expression)?)))
+            }
+            MemberExpression::ComputedMemberExpression(c) => {
+                if let Expression::StringLiteral(s) = &c.expression {
+                    if let Some(n) = s.value.as_str().filter(|n| !chiffre(n)) {
+                        return Ok((self.expr(&c.object)?, Cle::Nom(n.into())));
+                    }
+                }
+                let (o, k) = self.paire(&c.object, &c.expression)?;
+                Ok((o, Cle::Reg(k)))
+            }
+        }
+    }
+    fn lire_membre(&mut self, d: Rg, o: Rg, k: &Cle) -> E {
+        match k {
+            Cle::Nom(n) => {
+                let c = self.cache(n)?;
+                self.emet(if n == "length" { Op::Longueur } else { Op::Lire }, d, o, c);
+            }
+            Cle::Reg(k) => {
+                self.emet(Op::LireEl, d, o, *k);
+            }
+            Cle::Super(k) => {
+                self.emet(Op::LireSuper, d, *k, 0);
+            }
+        }
+        Ok(())
+    }
+    fn ecrire_membre(&mut self, o: Rg, k: &Cle, v: Rg) -> E {
+        match k {
+            Cle::Nom(n) => {
+                let c = self.cache(n)?;
+                self.emet(Op::Ecrire, o, v, c);
+            }
+            Cle::Super(k) => {
+                self.emet(Op::EcrireSuper, *k, v, 0);
+            }
+            Cle::Reg(k) => {
+                self.emet(Op::EcrireEl, o, *k, v);
+            }
+        }
+        Ok(())
+    }
+    fn affecter_cible(&mut self, c: &'a AssignmentTarget<'a>, r: Rg) -> E {
+        match c {
+            AssignmentTarget::AssignmentTargetIdentifier(i) => {
+                let l = self.lieu(i)?;
+                self.affecter_nom(i, l, r);
+                Ok(())
+            }
+            c => match c.as_member_expression() {
+                Some(m) => {
+                    let (o, k) = self.membre(m)?;
+                    self.ecrire_membre(o, &k, r)
+                }
+                None => self.affecter_motif(c, r),
+            },
+        }
+    }
+    fn fleche(&mut self, f: &'a ArrowFunctionExpression<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
+        let (l, e) = match &f.body {
+            ArrowFunctionBody::FunctionBody(b) => (&b.statements[..], None),
+            b => (&[][..], b.as_expression()),
+        };
+        self.fonction(nom, f.scope_id.get().unwrap(), &f.params, l, e, true, None, f.span, (false, f.r#async), d)
+    }
+    fn binaire(op: BinaryOperator) -> Option<Op> {
+        use BinaryOperator::*;
+        Some(match op {
+            Addition => Op::Add,
+            Subtraction => Op::Sous,
+            Multiplication => Op::Mult,
+            Division => Op::Div,
+            Remainder => Op::Mod,
+            Exponential => Op::Puis,
+            BitwiseAnd => Op::Et,
+            BitwiseOR => Op::Ou,
+            BitwiseXOR => Op::Oux,
+            ShiftLeft => Op::Gauche,
+            ShiftRight => Op::Droite,
+            ShiftRightZeroFill => Op::DroiteNS,
+            LessThan => Op::Lt,
+            LessEqualThan => Op::Le,
+            GreaterThan => Op::Gt,
+            GreaterEqualThan => Op::Ge,
+            Equality => Op::Eg,
+            Inequality => Op::Ne,
+            StrictEquality => Op::Seg,
+            StrictInequality => Op::Sne,
+            In => Op::Dans,
+            Instanceof => Op::InstanceDe,
+        })
+    }
+    fn calcul(&mut self, op: BinaryOperator, d: Rg, a: Rg, b: &'a Expression<'a>, rb: Option<Rg>) -> E {
+        if rb.is_none() {
+            if let Expression::NumericLiteral(n) = b {
+                let v = n.value;
+                if v.fract() == 0.0 && v.abs() < 32000.0 && (v != 0.0 || v.is_sign_positive()) {
+                    if op == BinaryOperator::BitwiseAnd {
+                        self.emet(Op::EtK, d, a, v as i16 as u16);
+                        return Ok(());
+                    }
+                    if op == BinaryOperator::Subtraction && v != 0.0 {
+                        // `x - n` convertit x en nombre, comme `AddI`.
+                        self.emet(Op::AddI, d, a, (-v) as i16 as u16);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let rb = match rb {
+            Some(r) => r,
+            None => self.expr(b)?,
+        };
+        self.emet(Self::binaire(op).unwrap(), d, a, rb);
+        Ok(())
+    }
+    /// Appels : r[base] = fonction, r[base+1] = this, puis arguments, dans des registres consécutifs.
+    fn appel(&mut self, c: &'a CallExpression<'a>, d: Option<Rg>) -> E<Rg> {
+        let d = d.unwrap_or_else(|| self.reg());
+        let sauve = self.h().libre;
+        let base = self.reg();
+        if matches!(c.callee, Expression::Super(_)) {
+            if self.h().fleche {
+                return Err("super() dans une fléchée".into());
+            }
+            self.reg();
+            let l = self.reg();
+            self.tableau_arguments(&c.arguments, l)?;
+            self.emet(Op::SuperAppel, 0, base, 0);
+            self.emet(Op::Champs, 0, 0, 0);
+            self.h().libre = sauve;
+            return Ok(0);
+        }
+        let ceci = self.reg();
+        let mut nu = false;
+        let mut cal = &c.callee;
+        while let Expression::ParenthesizedExpression(p) = cal {
+            cal = &p.expression;
+        }
+        match cal.as_member_expression() {
+            Some(m) => {
+                match m {
+                    MemberExpression::StaticMemberExpression(s) if !matches!(s.object, Expression::Super(_)) => {
+                        self.vers(&s.object, ceci)?;
+                        self.facultatif(s.optional, ceci)?;
+                        self.lire_membre(base, ceci, &Cle::Nom(s.property.name.to_string()))?;
+                    }
+                    _ => {
+                        let (o, k) = self.membre(m)?;
+                        self.emet(Op::Copie, ceci, o, 0);
+                        self.lire_membre(base, ceci, &k)?;
+                    }
+                }
+                self.h().libre = ceci + 1;
+            }
+            None => {
+                // `(a?.b)()` garde `a` pour `this`.
+                let m = if let Expression::ChainExpression(c) = cal { c.expression.as_member_expression() } else { None };
+                if let Some(m) = m {
+                    self.chaines.push(vec![]);
+                    let (o, k) = self.membre(m)?;
+                    self.emet(Op::Copie, ceci, o, 0);
+                    self.lire_membre(base, ceci, &k)?;
+                    let j = self.emet(Op::Saut, 0, 0, 0);
+                    let l = self.chaines.pop().unwrap();
+                    self.poser(l)?;
+                    self.imm(Some(base), INDEF);
+                    self.poser(vec![j])?;
+                    self.h().libre = ceci + 1;
+                } else {
+                    // L'appel pose lui-même `this`, sauf dans un `with`.
+                    nu = self.avec.is_empty() && !c.arguments.iter().any(|a| a.is_spread());
+                    if !nu {
+                        self.imm(Some(ceci), INDEF);
+                    }
+                    match cal {
+                        Expression::Identifier(i) if !self.avec.is_empty() && matches!(self.lieu(i)?, Lieu::Avec(_)) => {
+                            let Lieu::Avec(n) = self.lieu(i)? else { unreachable!() };
+                            self.par_avec(n, |s, o, k| {
+                                s.emet(Op::Copie, ceci, o, 0);
+                                let _ = s.lire_membre(base, ceci, k);
+                            }, |s, l| {
+                                s.lire(l, Some(base));
+                            });
+                        }
+                        _ => self.vers(cal, base)?,
+                    }
+                }
+            }
+        }
+        self.facultatif(c.optional, base)?;
+        if c.arguments.iter().any(|a| a.is_spread()) {
+            let l = self.reg();
+            self.tableau_arguments(&c.arguments, l)?;
+            self.emet(Op::AppelEtale, base, d, 0);
+        } else {
+            self.arguments(&c.arguments)?;
+            self.emet(if nu { Op::AppelNu } else { Op::Appel }, d, base, c.arguments.len() as u16);
+        }
+        self.h().libre = sauve;
+        Ok(d)
+    }
+    fn tableau_arguments(&mut self, l: &'a [Argument<'a>], t: Rg) -> E {
+        self.emet32(Op::NeufTab, t, l.len() as u32);
+        for a in l {
+            let sauve = self.h().libre;
+            match a {
+                Argument::SpreadElement(s) => {
+                    let v = self.expr(&s.argument)?;
+                    self.emet(Op::EtalerTab, t, v, 0);
+                }
+                a => {
+                    let v = self.expr(a.to_expression())?;
+                    self.emet(Op::Pousser, t, v, 0);
+                }
+            }
+            self.h().libre = sauve;
+        }
+        Ok(())
+    }
+    fn arguments(&mut self, l: &'a [Argument<'a>]) -> E {
+        for a in l {
+            let e = a.as_expression().ok_or("argument étalé")?;
+            let r = self.reg();
+            self.vers(e, r)?;
+        }
+        Ok(())
+    }
+    fn val(&mut self, e: &'a Expression<'a>, d: Option<Rg>) -> E<Rg> {
+        // Registre d'arrivée : jamais écrit avant la dernière lecture des opérandes.
+        macro_rules! dest {
+            () => {
+                match d {
+                    Some(d) => d,
+                    None => self.reg(),
+                }
+            };
+        }
+        Ok(match e {
+            Expression::ParenthesizedExpression(p) => return self.val(&p.expression, d),
+            Expression::NumericLiteral(n) => {
+                let v = n.value;
+                if v.fract() == 0.0 && v.abs() < 1e9 && tient(v as i64) && (v != 0.0 || v.is_sign_positive()) {
+                    self.imm(d, ent(v as i32))
+                } else {
+                    let k = self.constante(Constante::Reel(v.to_bits()));
+                    let r = dest!();
+                    self.emet32(Op::Const, r, k);
+                    r
+                }
+            }
+            Expression::StringLiteral(s) => self.texte_js(d, &s.value),
+            Expression::BooleanLiteral(b) => self.imm(d, if b.value { VRAI } else { FAUX }),
+            Expression::NullLiteral(_) => self.imm(d, NUL),
+            Expression::Identifier(i) => {
+                if i.name == "undefined" {
+                    return Ok(self.imm(d, INDEF));
+                }
+                if i.name == "arguments" {
+                    if i.reference_id.get().is_none_or(|r| self.sc.get_reference(r).symbol_id().is_none()) {
+                        // Une fléchée lit ceux de la fonction qui l'entoure.
+                        let c = self.c.iter().rev().find(|c| !c.fleche).and_then(|c| c.arguments);
+                        if let Some(l) = c {
+                            return Ok(self.lire(l, d));
+                        }
+                    }
+                }
+                let l = self.lieu(i)?;
+                if matches!(l, Lieu::Ctx(..)) && self.surveillee(i) {
+                    // Contrôlée par la lecture elle-même.
+                    let r = self.lire(l, d);
+                    let x = self.h().f.ins.last_mut().unwrap();
+                    *x = *x & !0xffff | Op::LireCtxV as u64;
+                    return Ok(r);
+                }
+                self.controler(i, l);
+                self.lire(l, d)
+            }
+            Expression::ThisExpression(_) => match d {
+                Some(d) => {
+                    self.emet(Op::Copie, d, 0, 0);
+                    d
+                }
+                None => 0,
+            },
+            Expression::TemplateLiteral(t) => {
+                let r = dest!();
+                let sauve = self.h().libre;
+                let base = self.h().libre;
+                let mut n = 0;
+                for (i, q) in t.quasis.iter().enumerate() {
+                    let s = q.value.cooked.as_ref().and_then(|s| s.as_str()).map(vrai).ok_or("gabarit")?;
+                    if !s.is_empty() || t.expressions.is_empty() {
+                        let x = self.reg();
+                        self.texte(Some(x), &s);
+                        n += 1;
+                    }
+                    if let Some(e) = t.expressions.get(i) {
+                        let x = self.reg();
+                        self.vers(e, x)?;
+                        self.emet(Op::Texte, x, x, 0);
+                        n += 1;
+                    }
+                }
+                self.emet(Op::Coller, r, base, n);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::ObjectExpression(o) => {
+                let sauve = self.h().libre;
+                if let Some(noms) = noms_simples(o).filter(|n| (1..=PLAGE_MAX).contains(&n.len()) && sauve < 900) {
+                    for (p, n) in o.properties.iter().zip(&noms) {
+                        let ObjectPropertyKind::ObjectProperty(p) = p else { unreachable!() };
+                        let x = self.reg();
+                        self.nommer_vers(&p.value, n, x)?;
+                    }
+                    let mut c = 0;
+                    for (i, n) in noms.iter().enumerate() {
+                        let x = self.cache(n)?;
+                        if i == 0 { c = x }
+                    }
+                    self.h().libre = sauve;
+                    let d = d.unwrap_or_else(|| self.reg());
+                    self.emet(Op::LitObj, d, sauve | (noms.len() as u16) << 10, c);
+                    return Ok(d);
+                }
+                // Construit à part : `d` peut être lu par les valeurs.
+                let r = self.reg();
+                let n = o.properties.iter().map(|p| if matches!(p, ObjectPropertyKind::SpreadProperty(_)) { 4 } else { 1 }).sum::<usize>().min(32);
+                self.emet(Op::NeufObj, r, n as u16, 0);
+                for p in &o.properties {
+                    let s2 = self.h().libre;
+                    match p {
+                        ObjectPropertyKind::SpreadProperty(s) => {
+                            let v = self.expr(&s.argument)?;
+                            self.emet(Op::EtalerObj, r, v, 0);
+                        }
+                        ObjectPropertyKind::MethodProperty(p) => {
+                            let k = self.cle_membre(&p.key)?;
+                            self.extra = F_METHODE;
+                            let v = self.fn_expr(&p.value, &nom_cle(&p.key).unwrap_or_default(), None)?;
+                            let op = match p.kind {
+                                ObjectMethodKind::Get => Op::DefGet,
+                                ObjectMethodKind::Set => Op::DefSet,
+                                ObjectMethodKind::Method => Op::DefMethode,
+                            };
+                            self.emet(op, r, k, v | 0x8000);
+                        }
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            match nom_cle(&p.key).filter(|n| !chiffre(n)) {
+                                Some(n) => {
+                                    if n == "__proto__" && !p.shorthand && !matches!(p.key, PropertyKey::StringLiteral(_)) {
+                                        let v = self.expr(&p.value)?;
+                                        self.emet(Op::Proto, r, v, 0);
+                                        self.h().libre = s2;
+                                        continue;
+                                    }
+                                    let v = self.nommer(&p.value, &n, None)?;
+                                    let c = self.cache(&n)?;
+                                    self.emet(Op::Definir, r, v, c);
+                                }
+                                None => {
+                                    let k = self.reg();
+                                    match nom_cle(&p.key) {
+                                        Some(n) => {
+                                            self.texte(Some(k), &n);
+                                        }
+                                        None => self.vers(p.key.to_expression(), k)?,
+                                    }
+                                    let anonyme = matches!(&p.value, Expression::ArrowFunctionExpression(_)) || matches!(&p.value, Expression::FunctionExpression(f) if f.id.is_none()) || matches!(&p.value, Expression::ClassExpression(c) if c.id.is_none());
+                                    let v = self.expr(&p.value)?;
+                                    // Une fonction anonyme prend le nom de la clé calculée.
+                                    if anonyme { self.emet(Op::DefMethode, r, k, v | 0x8000) } else { self.emet(Op::DefinirEl, r, k, v) };
+                                }
+                            }
+                        }
+                    }
+                    self.h().libre = s2;
+                }
+                if let Some(d) = d {
+                    self.emet(Op::Copie, d, r, 0);
+                    self.h().libre = sauve;
+                    return Ok(d);
+                }
+                r
+            }
+            Expression::ArrayExpression(a) => {
+                let sauve = self.h().libre;
+                if (1..=PLAGE_MAX).contains(&a.elements.len()) && sauve < 900 && !a.elements.iter().any(|x| x.is_spread()) {
+                    for x in &a.elements {
+                        let r = self.reg();
+                        match x.as_expression() {
+                            Some(e) => self.vers(e, r)?,
+                            None => {
+                                self.imm(Some(r), TROU);
+                            }
+                        }
+                    }
+                    self.h().libre = sauve;
+                    let d = d.unwrap_or_else(|| self.reg());
+                    self.emet(Op::LitTab, d, sauve | (a.elements.len() as u16) << 10, 0);
+                    return Ok(d);
+                }
+                let r = self.reg();
+                self.emet32(Op::NeufTab, r, a.elements.len() as u32);
+                for x in &a.elements {
+                    let s2 = self.h().libre;
+                    match x {
+                        ArrayExpressionElement::SpreadElement(s) => {
+                            let v = self.expr(&s.argument)?;
+                            self.emet(Op::EtalerTab, r, v, 0);
+                        }
+                        ArrayExpressionElement::Elision(_) => {
+                            let v = self.imm(None, TROU);
+                            self.emet(Op::Pousser, r, v, 0);
+                        }
+                        x => {
+                            let v = self.expr(x.to_expression())?;
+                            self.emet(Op::Pousser, r, v, 0);
+                        }
+                    }
+                    self.h().libre = s2;
+                }
+                if let Some(d) = d {
+                    self.emet(Op::Copie, d, r, 0);
+                    self.h().libre = sauve;
+                    return Ok(d);
+                }
+                r
+            }
+            Expression::FunctionExpression(f) => self.fn_expr(f, f.id.as_ref().map_or("", |i| i.name.as_str()), d)?,
+            Expression::ArrowFunctionExpression(f) => self.fleche(f, "", d)?,
+            Expression::SequenceExpression(s) => {
+                let (der, l) = s.expressions.split_last().unwrap();
+                l.iter().try_for_each(|x| self.effet(x))?;
+                return self.val(der, d);
+            }
+            Expression::UnaryExpression(u) => {
+                match u.operator {
+                    UnaryOperator::Void => {
+                        self.effet(&u.argument)?;
+                        return Ok(self.imm(d, INDEF));
+                    }
+                    UnaryOperator::UnaryNegation => {
+                        if let Expression::NumericLiteral(n) = &u.argument {
+                            if n.value.fract() == 0.0 && n.value != 0.0 && n.value < 1e9 {
+                                return Ok(self.imm(d, ent(-n.value as i32)));
+                            }
+                        }
+                    }
+                    UnaryOperator::Delete => {
+                        let mut a = &u.argument;
+                        while let Expression::ParenthesizedExpression(p) = a {
+                            a = &p.expression;
+                        }
+                        if let Expression::ChainExpression(c) = a {
+                            let m = c.expression.as_member_expression().ok_or("delete")?;
+                            let t = self.reg();
+                            self.chaines.push(vec![]);
+                            let (o, k) = self.membre(m)?;
+                            let k = self.registre_cle(k);
+                            self.emet(Op::SupprimerEl, t, o, k);
+                            let j = self.emet(Op::Saut, 0, 0, 0);
+                            let l = self.chaines.pop().unwrap();
+                            self.poser(l)?;
+                            self.imm(Some(t), VRAI);
+                            self.poser(vec![j])?;
+                            return Ok(self.copie(t, d));
+                        }
+                        let Some(m) = a.as_member_expression() else {
+                            if let Expression::Identifier(i) = a {
+                                if let Lieu::Global(_) = self.lieu(i)? {
+                                    let n = self.g.index("globalThis");
+                                    let r = dest!();
+                                    let g = self.lire(Lieu::Global(n), None);
+                                    let k = self.texte(None, &i.name);
+                                    self.emet(Op::SupprimerEl, r, g, k);
+                                    return Ok(r);
+                                }
+                            }
+                            let v = !matches!(a, Expression::Identifier(_));
+                            self.effet(a)?;
+                            return Ok(self.imm(d, if v { VRAI } else { FAUX }));
+                        };
+                        let r = dest!();
+                        let (o, k) = self.membre(m)?;
+                        let k = self.registre_cle(k);
+                        self.emet(Op::SupprimerEl, r, o, k);
+                        return Ok(r);
+                    }
+                    UnaryOperator::LogicalNot if matches!(&u.argument, Expression::NumericLiteral(_)) => {
+                        let Expression::NumericLiteral(n) = &u.argument else { unreachable!() };
+                        return Ok(self.imm(d, if n.value == 0.0 { VRAI } else { FAUX }));
+                    }
+                    UnaryOperator::Typeof if !self.avec.is_empty() && matches!(&u.argument, Expression::Identifier(_)) => {
+                        let Expression::Identifier(i) = &u.argument else { unreachable!() };
+                        let r = dest!();
+                        let voulu = |s: &mut Self, l| match l {
+                            Lieu::Global(n) => {
+                                s.emet32(Op::TypeDeGlobal, r, n);
+                            }
+                            l => {
+                                let t = s.lire(l, None);
+                                s.emet(Op::TypeDe, r, t, 0);
+                            }
+                        };
+                        match self.lieu(i)? {
+                            Lieu::Avec(n) => self.par_avec(n, |s, o, k| {
+                                let _ = s.lire_membre(r, o, k);
+                                s.emet(Op::TypeDe, r, r, 0);
+                            }, voulu),
+                            l => voulu(self, l),
+                        }
+                        return Ok(r);
+                    }
+                    UnaryOperator::Typeof if self.libre_globale(&u.argument) => {
+                        let Expression::Identifier(i) = &u.argument else { unreachable!() };
+                        if i.name != "undefined" {
+                            let n = self.g.index(&i.name);
+                            let r = dest!();
+                            self.emet32(Op::TypeDeGlobal, r, n);
+                            return Ok(r);
+                        }
+                    }
+                    _ => {}
+                }
+                let a = self.expr(&u.argument)?;
+                let r = dest!();
+                let op = match u.operator {
+                    UnaryOperator::LogicalNot => Op::Non,
+                    UnaryOperator::UnaryNegation => Op::Neg,
+                    UnaryOperator::UnaryPlus => Op::Num,
+                    UnaryOperator::BitwiseNot => Op::NonBits,
+                    _ => Op::TypeDe,
+                };
+                self.emet(op, r, a, 0);
+                r
+            }
+            Expression::UpdateExpression(u) => {
+                let r = self.increment(u, u.prefix)?;
+                // `y = x++` : la valeur rendue ne doit pas suivre la variable.
+                if u.prefix && d.is_none() && self.est_local(r) { r } else { self.copie(r, d) }
+            }
+            Expression::BinaryExpression(b) => {
+                let mut a = self.expr(&b.left)?;
+                if self.est_local(a) && affecte(&b.right) {
+                    let t = self.reg();
+                    self.emet(Op::Copie, t, a, 0);
+                    a = t;
+                }
+                let sauve = self.h().libre;
+                let r = dest!();
+                // Le résultat est écrit après les deux lectures : `r` peut être un opérande.
+                self.calcul(b.operator, r, a, &b.right, None)?;
+                self.h().libre = sauve.max(if d.is_none() { r + 1 } else { 0 });
+                r
+            }
+            Expression::LogicalExpression(l) => {
+                // Le premier opérande ne doit pas être visible dans `d` si le second le lit.
+                let t = self.reg();
+                self.vers(&l.left, t)?;
+                let j = match l.operator {
+                    LogicalOperator::And => self.emet(Op::SautF, t, 0, 0),
+                    LogicalOperator::Or => self.emet(Op::SautV, t, 0, 0),
+                    LogicalOperator::Coalesce => self.emet(Op::SautPasRien, t, 0, 0),
+                };
+                self.vers(&l.right, t)?;
+                self.poser(vec![j])?;
+                self.copie(t, d)
+            }
+            Expression::ConditionalExpression(c) => {
+                let f = self.condition(&c.test, false)?;
+                let t = self.reg();
+                self.vers(&c.consequent, t)?;
+                let j = self.emet(Op::Saut, 0, 0, 0);
+                self.poser(f)?;
+                self.vers(&c.alternate, t)?;
+                self.poser(vec![j])?;
+                self.copie(t, d)
+            }
+            Expression::AssignmentExpression(a) => {
+                let r = self.affectation(a)?;
+                self.copie(r, d)
+            }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                let m = e.as_member_expression().unwrap();
+                let r = dest!();
+                self.val_membre(m, r)?;
+                r
+            }
+            Expression::PrivateFieldExpression(_) => {
+                let r = dest!();
+                self.val_membre(e.as_member_expression().unwrap(), r)?;
+                r
+            }
+            Expression::ChainExpression(c) => {
+                let t = self.reg();
+                self.chaines.push(vec![]);
+                match c.expression.as_member_expression() {
+                    Some(m) => self.val_membre(m, t)?,
+                    None => {
+                        let ChainElement::CallExpression(c) = &c.expression else { return Err("chaîne".into()) };
+                        self.appel(c, Some(t))?;
+                    }
+                }
+                let j = self.emet(Op::Saut, 0, 0, 0);
+                let l = self.chaines.pop().unwrap();
+                self.poser(l)?;
+                self.imm(Some(t), INDEF);
+                self.poser(vec![j])?;
+                self.copie(t, d)
+            }
+            Expression::ClassExpression(c) => {
+                let r = self.classe(c, c.id.as_ref().map_or("", |i| i.name.as_str()))?;
+                self.copie(r, d)
+            }
+            Expression::AwaitExpression(a) => {
+                let r = dest!();
+                let sauve = self.h().libre;
+                let v = self.expr(&a.argument)?;
+                self.attendre(r, v);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::YieldExpression(y) if y.delegate => {
+                let t = self.reg();
+                let agen = self.h().asy;
+                let o = self.expr(y.argument.as_ref().unwrap())?;
+                let it = self.reg();
+                self.reg();
+                self.reg();
+                self.emet(if agen { Op::IterAsync } else { Op::IterDebut }, it, o, 0);
+                let v = self.imm(None, INDEF);
+                let x = self.reg();
+                let la = self.ici();
+                self.emet(Op::Deleguer, v, it, 0);
+                let suite = self.ici();
+                if agen {
+                    self.attendre(v, v);
+                }
+                self.lire_membre(x, v, &Cle::Nom("done".into()))?;
+                self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+                let fin = self.emet(Op::SautV, x, 0, 0);
+                let e = self.emet(Op::Essayer, 0, 0, 0);
+                self.emet(Op::Ceder, v, v, 0);
+                self.emet(Op::FinEssai, 1, 0, 0);
+                let s = self.emet(Op::Saut, 0, 0, 0);
+                self.viser(s, la)?;
+                self.poser(vec![e])?;
+                // Exception ou retour demandés de l'extérieur : l'itérateur intérieur les reçoit.
+                self.emet(Op::Attrape, v, 0, 0);
+                self.emet(Op::Deleguer, v, it, 1);
+                let s = self.emet(Op::Saut, 0, 0, 0);
+                self.viser(s, suite)?;
+                self.poser(vec![fin])?;
+                self.emet(Op::Copie, t, v, 0);
+                self.copie(t, d)
+            }
+            Expression::YieldExpression(y) => {
+                let r = dest!();
+                let sauve = self.h().libre;
+                let v = match &y.argument {
+                    Some(e) => self.expr(e)?,
+                    None => self.imm(None, INDEF),
+                };
+                self.emet(Op::Ceder, r, v, 0);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::RegExpLiteral(x) => {
+                let (s, f) = (x.regex.pattern.text.to_string(), x.regex.flags.to_string());
+                let (s, f) = (self.constante(Constante::Texte(s)), self.constante(Constante::Texte(f)));
+                let r = dest!();
+                self.emet(Op::Regex, r, u16::try_from(s).map_err(|_| "trop de constantes")?, u16::try_from(f).map_err(|_| "trop de constantes")?);
+                r
+            }
+            Expression::TaggedTemplateExpression(t) => {
+                let r = dest!();
+                let sauve = self.h().libre;
+                let (base, ceci) = (self.reg(), self.reg());
+                match t.tag.as_member_expression() {
+                    Some(m) => {
+                        let (o, k) = self.membre(m)?;
+                        self.emet(Op::Copie, ceci, o, 0);
+                        self.lire_membre(base, ceci, &k)?;
+                    }
+                    None => {
+                        self.vers(&t.tag, base)?;
+                        self.imm(Some(ceci), INDEF);
+                    }
+                }
+                self.h().libre = ceci + 1;
+                let q = &t.quasi.quasis;
+                let k = self.constante(Constante::Gabarit(q.iter().map(|q| q.value.cooked.as_ref().and_then(|s| s.as_str()).map(String::from)).collect(), q.iter().map(|q| q.value.raw.to_string()).collect()));
+                let a = self.reg();
+                self.emet32(Op::Const, a, k);
+                for e in &t.quasi.expressions {
+                    let a = self.reg();
+                    self.vers(e, a)?;
+                }
+                self.emet(Op::Appel, r, base, 1 + t.quasi.expressions.len() as u16);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::NewTarget(_) => {
+                let r = dest!();
+                self.emet(Op::NouvCible, r, 0, 0);
+                r
+            }
+            Expression::PrivateInExpression(p) => {
+                let n = self.prive(&p.left.name)?;
+                let r = dest!();
+                let sauve = self.h().libre;
+                let o = self.expr(&p.right)?;
+                let k = self.texte(None, &n);
+                self.emet(Op::Dans, r, k, o);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::CallExpression(c) => self.appel(c, d)?,
+            Expression::NewExpression(n) => {
+                let r = dest!();
+                let sauve = self.h().libre;
+                let base = self.reg();
+                self.reg();
+                self.vers(&n.callee, base)?;
+                if n.arguments.iter().any(|a| a.is_spread()) {
+                    let l = self.reg();
+                    self.tableau_arguments(&n.arguments, l)?;
+                    self.emet(Op::AppelEtale, base, r, 1);
+                } else {
+                    self.arguments(&n.arguments)?;
+                    self.emet(Op::Construire, r, base, n.arguments.len() as u16);
+                }
+                self.h().libre = sauve;
+                r
+            }
+            e => return Err(format!("expression {}", &self.src[e.span().start as usize..(e.span().end as usize).min(e.span().start as usize + 24)].escape_debug())),
+        })
+    }
+    fn val_membre(&mut self, m: &'a MemberExpression<'a>, r: Rg) -> E {
+        let sauve = self.h().libre;
+        let (o, k) = self.membre(m)?;
+        self.lire_membre(r, o, &k)?;
+        self.h().libre = sauve;
+        Ok(())
+    }
+    fn registre_cle(&mut self, k: Cle) -> Rg {
+        match k {
+            Cle::Nom(n) => self.texte(None, &n),
+            Cle::Reg(k) | Cle::Super(k) => k,
+        }
+    }
+    fn copie(&mut self, r: Rg, d: Option<Rg>) -> Rg {
+        match d {
+            Some(d) if d != r => {
+                self.emet(Op::Copie, d, r, 0);
+                d
+            }
+            _ => r,
+        }
+    }
+    fn affectation(&mut self, a: &'a AssignmentExpression<'a>) -> E<Rg> {
+        let logique = a.operator.to_logical_operator();
+        if let AssignmentTarget::AssignmentTargetIdentifier(i) = &a.left {
+            let l = self.lieu(i)?;
+            let l0 = l;
+            if a.operator == AssignmentOperator::Assign {
+                let surveillee = self.surveillee(i);
+                let r = self.nommer(&a.right, &i.name, match l { Lieu::Reg(r) if !surveillee => Some(r), _ => None })?;
+                self.controler(i, l0);
+                self.affecter_nom(i, l, r);
+                return Ok(r);
+            }
+            self.controler(i, l0);
+            if let Some(op) = logique {
+                let t = self.reg();
+                self.lire(l, Some(t));
+                let j = self.emet(match op { LogicalOperator::And => Op::SautF, LogicalOperator::Or => Op::SautV, _ => Op::SautPasRien }, t, 0, 0);
+                self.vers(&a.right, t)?;
+                self.affecter_nom(i, l, t);
+                self.poser(vec![j])?;
+                return Ok(t);
+            }
+            let mut x = self.lire(l, None);
+            if self.est_local(x) && affecte(&a.right) {
+                let t = self.reg();
+                self.emet(Op::Copie, t, x, 0);
+                x = t;
+            }
+            let d = if let Lieu::Reg(r) = l { r } else { self.reg() };
+            self.calcul(a.operator.to_binary_operator().unwrap(), d, x, &a.right, None)?;
+            self.affecter_nom(i, l, d);
+            return Ok(d);
+        }
+        let Some(m) = a.left.as_member_expression() else {
+            // La source peut être une variable que le motif réécrit : la mettre à l'abri.
+            let r = self.reg();
+            self.vers(&a.right, r)?;
+            self.affecter_motif(&a.left, r)?;
+            return Ok(r);
+        };
+        let (mut o, k) = self.membre(m)?;
+        if self.est_local(o) && affecte(&a.right) {
+            let t = self.reg();
+            self.emet(Op::Copie, t, o, 0);
+            o = t;
+        }
+        if a.operator == AssignmentOperator::Assign {
+            let r = self.expr(&a.right)?;
+            self.ecrire_membre(o, &k, r)?;
+            return Ok(r);
+        }
+        let v = self.reg();
+        self.lire_membre(v, o, &k)?;
+        if let Some(op) = logique {
+            let j = self.emet(match op { LogicalOperator::And => Op::SautF, LogicalOperator::Or => Op::SautV, _ => Op::SautPasRien }, v, 0, 0);
+            self.vers(&a.right, v)?;
+            self.ecrire_membre(o, &k, v)?;
+            self.poser(vec![j])?;
+            return Ok(v);
+        }
+        self.calcul(a.operator.to_binary_operator().unwrap(), v, v, &a.right, None)?;
+        self.ecrire_membre(o, &k, v)?;
+        Ok(v)
+    }
+}
+enum Cle {
+    Nom(String),
+    Reg(Rg),
+    /// super[registre]
+    Super(Rg),
+}
+/// Noms d'un objet littéral fait seulement de `nom: valeur`, tous différents.
+fn noms_simples(o: &ObjectExpression) -> Option<Vec<String>> {
+    let mut l: Vec<String> = Vec::with_capacity(o.properties.len());
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+        let n = nom_cle(&p.key).filter(|n| !chiffre(n) && n != "__proto__" && !l.contains(n))?;
+        l.push(n);
+    }
+    Some(l)
+}
+/// Nom connu d'avance ; les autres clés s'évaluent.
+fn nom_cle(k: &PropertyKey) -> Option<String> {
+    match k {
+        PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
+        PropertyKey::StaticStringLiteral(s) => s.value.as_str().map(|s| vrai(s).into_owned()),
+        PropertyKey::StringLiteral(s) => s.value.as_str().map(|s| vrai(s).into_owned()),
+        PropertyKey::StaticNumericLiteral(n) => Some(crate::vm::ecrire_nombre(n.value)),
+        _ => None,
+    }
+}
+/// Peut-être un indice : ne passe pas par les caches.
+fn chiffre(n: &str) -> bool {
+    n.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+/// Valeur d'un littéral qui tient dans 16 bits.
+fn immediat(e: &Expression) -> Option<u16> {
+    match e {
+        Expression::BooleanLiteral(b) => Some(crate::tas::bool_v(b.value) as u16),
+        Expression::NumericLiteral(n) if n.value.fract() == 0.0 && (0.0..32000.0).contains(&n.value) => Some(ent(n.value as i32) as u16),
+        _ => None,
+    }
+}
+fn est_indef(e: &Expression) -> bool {
+    match e {
+        Expression::Identifier(i) => i.name == "undefined",
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void && matches!(u.argument, Expression::NumericLiteral(_)),
+        _ => false,
+    }
+}
+
+/// `\0` en tête est la marque des noms privés : un vrai texte de cette forme la double (voir `Vm::installer`).
+fn vrai(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.starts_with('\0') { format!("\0{s}").into() } else { s.into() }
+}

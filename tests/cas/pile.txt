@@ -1,0 +1,18 @@
+entiers 4295612
+reels 15784161
+compare 4999994
+egal 3000001
+sauts 15000001
+objet 14000000
+accesseur 6000000
+proxy 1000000
+tableau 2881552
+polymorphe 1000000
+appels 11908768
+capture 5908768
+essai 1500000
+cles 9000000
+aiguillage 3628400
+chaine 4226158
+rappels 1125000
+longs 1500000 1000000 false true -1

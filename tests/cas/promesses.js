@@ -1,0 +1,35 @@
+const P = (x) => Promise.resolve(x), dire = (n) => (v) => print(n + ' ' + (v instanceof Error ? v.name + ':' + v.message : JSON.stringify(v)));
+print('debut');
+P(1).then(dire('a')).then(dire('b'));
+queueMicrotask(() => print('micro'));
+(async () => { print('sync'); await null; print('apres'); const r = await P(5); print(r); return r + 1; })().then(dire('async'));
+(async () => { throw new TypeError('t'); })().catch(dire('rejet'));
+(async () => { try { await Promise.reject(3); } catch (e) { print('attrape ' + e); } finally { print('fin'); } })();
+new Promise((r) => { print('executeur'); r(1); r(2); throw 1; }).then(dire('une fois'));
+new Promise((r, j) => { throw new Error('x'); }).catch(dire('jete'));
+new Promise((r) => r({ then(f) { print('thenable'); f(8); } })).then(dire('adopte'));
+Promise.all([1, P(2), { then(f) { f(3); } }]).then(dire('all'));
+Promise.all([]).then(dire('all vide'));
+Promise.all([1, Promise.reject('k')]).catch(dire('all rejet'));
+Promise.allSettled([1, Promise.reject('k')]).then(dire('settled'));
+Promise.race([new Promise(() => {}), P(4)]).then(dire('race'));
+Promise.any([Promise.reject(1), P(9)]).then(dire('any'));
+Promise.any([Promise.reject(1)]).catch((e) => print(e.name + e.errors));
+P(1).finally(() => print('finally')).then(dire('apres finally'));
+Promise.reject(2).finally(() => { throw 5; }).catch(dire('finally jete'));
+const p = P(3); print(Promise.resolve(p) === p);
+(async () => { for await (const x of [P(1), 2]) print('fa ' + x); })();
+async function* g() { try { yield 1; const x = yield P(2); print('recu ' + x); await null; yield* [7, 8]; } finally { print('ag fin'); } }
+(async () => { const i = g(); print(JSON.stringify(await i.next())); print(JSON.stringify(await i.next())); print(JSON.stringify(await i.next('r'))); print(JSON.stringify(await i.return(5))); print(JSON.stringify(await i.next())); })();
+(async () => { for await (const x of g()) { print('fag ' + x); if (x === 2) break; } })();
+class MP extends Promise { m() { return 'm'; } }
+print(new MP((r) => r(1)).then((x) => x) instanceof MP); print(MP.resolve(1).m());
+(async function () { print(this.k + arguments[0]); await 1; print(this.k + arguments[0]); }).call({ k: 1 }, 2);
+const o = { async m(a, b = a) { return [a, await b]; } }; o.m(4).then(dire('methode'));
+(async () => { const r = []; for (let i = 0; i < 3; i++) { await i; r.push(() => i); } print(r.map((f) => f()).join()); })();
+(async ({ a }) => a)().catch((e) => print(e.name));
+(async () => { const x = [await P(1), ...await P([2, 3])]; print(x.join() + `${await 4}`); return x; })();
+print(Promise.prototype.constructor === Promise); print(Object.prototype.toString.call((async () => {})()));
+let v = Promise.withResolvers(); v.promise.then(dire('wr')); v.resolve('ok');
+(async () => { label: for (const a of [1, 2]) { for (const b of [1, 2]) { await b; if (b === 2) continue label; print('l' + a + b); } } })();
+print('fin script');

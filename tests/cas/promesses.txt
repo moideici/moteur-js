@@ -1,0 +1,53 @@
+debut
+sync
+executeur
+true
+true
+m
+3
+true
+[object Promise]
+fin script
+a 1
+micro
+apres
+rejet TypeError:t
+attrape 3
+fin
+une fois 1
+jete Error:x
+thenable
+all vide []
+finally
+3
+TypeError
+wr "ok"
+l11
+b undefined
+5
+adopte 8
+all rejet "k"
+settled [{"status":"fulfilled","value":1},{"status":"rejected","reason":"k"}]
+race 4
+any 9
+AggregateError1
+finally jete 5
+fa 1
+{"value":1,"done":false}
+fag 1
+methode [4,4]
+async 6
+all [1,2,3]
+0,1,2
+1,2,34
+l21
+apres finally 1
+fa 2
+{"value":2,"done":false}
+recu r
+fag 2
+ag fin
+{"value":7,"done":false}
+ag fin
+{"value":5,"done":true}
+{"done":true}
