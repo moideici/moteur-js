@@ -234,6 +234,23 @@
   mettre(FA, { next: demander(gen), throw: demander(leve), return: demander(rend) });
   N.racine('agen', (g) => { const o = Object.create(FA); etats.set(o, { g, file: [] }); return o; });
 
+  // ---- constructeurs de fonctions asynchrones et génératrices ----
+  const evaluer = eval;
+  const sorte = (nom, mot, racine, propre) => {
+    const F = { [nom]: function (...a) { const corps = a.length ? a.pop() : ''; return evaluer(`(${mot} anonymous(${a.join(',')}\n) {\n${corps}\n})`); } }[nom];
+    const P = Object.create(Function.prototype);
+    Object.defineProperty(F, 'prototype', { value: P, writable: false });
+    Object.defineProperty(F, 'length', { value: 1, configurable: true });
+    Object.defineProperty(P, 'constructor', { value: F, configurable: true });
+    if (propre) { Object.defineProperty(P, 'prototype', { value: propre, configurable: true }); Object.defineProperty(propre, 'constructor', { value: P, configurable: true }); }
+    marque(P, nom);
+    Object.setPrototypeOf(F, Function);
+    N.racine(racine, P);
+  };
+  sorte('GeneratorFunction', 'function*', 'genfn', PG);
+  sorte('AsyncFunction', 'async function', 'asyncfn');
+  sorte('AsyncGeneratorFunction', 'async function*', 'agenfn', FA);
+
   // ---- tableaux d'octets : valeurs rangées dans un vrai tableau, derrière un proxy ----
   const TAMPON = new WeakMap(), VUE = new WeakMap();
   const ArrayBuffer = classe('ArrayBuffer', class ArrayBuffer {

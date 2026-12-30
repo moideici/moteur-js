@@ -1065,6 +1065,17 @@ pub fn racine(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         "gen" => rac::P_GEN,
         "promesse" => rac::P_PROMESSE,
         "date" => rac::P_DATE,
+        // Le prototype donné devient la forme des fonctions de cette sorte.
+        x @ ("genfn" | "asyncfn" | "agenfn") => {
+            let i = match x {
+                "genfn" => rac::F_GENFN,
+                "asyncfn" => rac::F_ASFN,
+                _ => rac::F_AGFN,
+            };
+            let p = a(m, b, n, 1);
+            m.rac[i] = m.forme_racine(p, 0);
+            return Ok(p);
+        }
         x => panic!("racine {x}"),
     };
     if n > 1 {

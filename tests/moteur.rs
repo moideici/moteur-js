@@ -25,7 +25,7 @@ fn temp(n: &str, s: &str) -> String {
 
 #[test]
 fn comme_node() {
-    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses", "bigint"] {
+    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses", "bigint", "evaluer"] {
         let att = std::fs::read_to_string(ici(&format!("tests/cas/{c}.txt"))).unwrap();
         let f = ici(&format!("tests/cas/{c}.js"));
         assert_eq!(lancer(&[&f]).0, att, "{c}");

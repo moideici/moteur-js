@@ -644,7 +644,8 @@ pub fn eval(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         s.insert_str(0, "\"use strict\";");
     }
     let ceci = m.pl(b);
-    m.evaluer_avec(&s, ceci)
+    let (e, ctx) = m.portee_eval();
+    m.evaluer_dans(&s, ceci, e, ctx)
 }
 pub fn fonction(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let mut l = vec![];

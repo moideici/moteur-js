@@ -359,6 +359,7 @@ ops! {$ m pc r b e i a bb c;
     direct fermeture {
         let h = &*sommet(m);
         let k = l(b, l(b, h.code, 2), 2 + (i >> 32) as usize);
+        if val_ent(l(b, k, 5)) as u32 & (F_GEN | F_ASYNC) != 0 { lent!() }
         let origine = if val_ent(l(b, k, 5)) as u32 & F_FLECHE != 0 { l(b, h.fon, 7) } else { 0 };
         let Some(f) = (*m).t.neuf_court(k::FON, 8) else { lent!() };
         for (j, v) in [racine(m, rac::F_FON), 0, k, ctx!(), g!(0), 0, origine].into_iter().enumerate() {

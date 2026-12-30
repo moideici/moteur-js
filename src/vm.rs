@@ -95,7 +95,11 @@ pub mod rac {
     /// Les noms que rend `typeof`.
     pub const TYPES: usize = 128;
     pub const P_BIG: usize = 136;
-    pub const N: usize = 137;
+    /// Formes des fonctions génératrices, asynchrones, et les deux : leurs prototypes diffèrent.
+    pub const F_GENFN: usize = 137;
+    pub const F_ASFN: usize = 138;
+    pub const F_AGFN: usize = 139;
+    pub const N: usize = 140;
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +339,10 @@ impl Vm {
             m.rac[f] = m.forme_racine(m.rac[p], 0);
         }
         m.rac[rac::F_ARGS] = m.forme_racine(po, 0);
+        // En attendant leurs prototypes, que pose `base.js`.
+        for f in [rac::F_GENFN, rac::F_ASFN, rac::F_AGFN] {
+            m.rac[f] = m.rac[rac::F_FON];
+        }
         m.rac[rac::SYMS] = m.t.vals(64, TROU);
         let g = m.objet();
         let h = m.t.l(g, 0);
@@ -1762,8 +1770,14 @@ impl Vm {
     }
     #[inline(always)]
     fn fermeture(&mut self, code: R, ctx: V, ceci: V, origine: V) -> R {
+        let forme = match val_ent(self.t.l(code, 5)) as u32 & (F_GEN | F_ASYNC) {
+            0 => rac::F_FON,
+            F_GEN => rac::F_GENFN,
+            F_ASYNC => rac::F_ASFN,
+            _ => rac::F_AGFN,
+        };
         let r = self.t.neuf(k::FON, 8);
-        self.t.e(r, 1, self.rac[rac::F_FON]);
+        self.t.e(r, 1, self.rac[forme]);
         self.t.e(r, 2, 0);
         self.t.e(r, 3, code);
         self.t.e(r, 4, ctx);
@@ -1794,9 +1808,14 @@ impl Vm {
     }
     /// Comme `evaluer`, avec le `this` du code évalué (celui de l'appelant pour un eval direct).
     pub(crate) fn evaluer_avec(&mut self, src: &str, ceci: V) -> Res {
+        self.evaluer_dans(src, ceci, compile::Evalue { externes: vec![] }, 0)
+    }
+    /// Comme `evaluer_avec`, sous le contexte `ctx` où vivent les variables que nomme `e`.
+    pub(crate) fn evaluer_dans(&mut self, src: &str, ceci: V, e: compile::Evalue, ctx: V) -> Res {
         let d = self.placer(src);
-        let p = compile::compiler(src, self, d).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
+        let p = compile::compiler_pour(src, self, d, Some(&e)).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
         let f = self.installer(&p);
+        self.t.ev(f, 4, ctx);
         self.appeler(f, ceci, &[])
     }
     fn est_eval(&self, f: V) -> bool {
@@ -1809,6 +1828,24 @@ impl Vm {
     /// L'appelant du natif en cours est-il du code strict ?
     pub(crate) fn appelant_strict(&self) -> bool {
         self.cadres.last().is_some_and(|c| val_ent(self.t.l(c.code, 5)) as u32 & F_LAXE == 0)
+    }
+    /// Variables que voit l'eval direct en cours, et le contexte de son appelant.
+    pub(crate) fn portee_eval(&mut self) -> (compile::Evalue, V) {
+        let mut e = compile::Evalue { externes: vec![] };
+        let Some(c) = self.cadres.last().copied() else { return (e, 0) };
+        // L'instruction d'appel est la précédente ; la liste, celle d'avant.
+        if c.pc >= 2 {
+            let i = unsafe { *(self.t.base.add(self.t.l(c.code, 1) as usize + 8) as *const u64).add(c.pc as usize - 2) };
+            if i as u16 == Op::PorteeEval as u16 {
+                let k = self.t.l(self.t.l(c.code, 2), 2 + (i >> 32) as usize);
+                for x in self.rust(k).split('\u{2}') {
+                    let mut x = x.splitn(3, '\u{1}');
+                    let (Some(n), Some(i), Some(nom)) = (x.next(), x.next(), x.next()) else { continue };
+                    e.externes.push((nom.into(), n.parse().unwrap_or(0), i.parse().unwrap_or(0)));
+                }
+            }
+        }
+        (e, c.ctx)
     }
     pub fn executer(&mut self, src: &str) -> Result<V, String> {
         let d = self.placer(src);
@@ -2488,7 +2525,7 @@ impl Vm {
                     s!(a, g!(bb));
                     s!(a + 1, g!(c));
                 }
-                Op::Aiguille => {}
+                Op::Aiguille | Op::PorteeEval => {}
                 Op::LitObj => {
                     decoder!(a, bb, c);
                     let (de, n) = plage(bb);
@@ -3318,11 +3355,18 @@ impl Vm {
                     let l = self.pl(bas + 2);
                     // Le tableau peut dépasser les registres de l'appelant : appel au-dessus de lui.
                     let h = self.cadres.last().unwrap().haut;
-                    let (f, ceci) = (self.pl(bas), self.pl(bas + 1));
+                    let (f, mut ceci) = (self.pl(bas), self.pl(bas + 1));
+                    if c == 2 {
+                        // `eval(...x)` reste un eval direct.
+                        self.eval_direct = self.est_eval(f);
+                        if self.eval_direct {
+                            ceci = g!(0);
+                        }
+                    }
                     self.pw(h, f);
                     self.pw(h + 1, ceci);
                     let n = ou!(self.deverser(h + 2, l));
-                    match self.entrer(h, n, bb as u16, if c != 0 { f } else { 0 }) {
+                    match self.entrer(h, n, bb as u16, if c == 1 { f } else { 0 }) {
                         Ok(None) => charger!(),
                         Ok(Some(v)) => {
                             charger!();

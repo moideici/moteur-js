@@ -187,6 +187,8 @@ pub enum Op {
     Numerique,
     /// a ← b ± 1 (c : le pas), nombre ou `BigInt`.
     Inc,
+    /// Sans effet : la constante bc liste les variables visibles de l'eval direct qui suit.
+    PorteeEval,
 }
 #[inline(always)]
 pub fn ins(op: Op, a: u16, b: u16, c: u16) -> u64 {
