@@ -98,6 +98,8 @@ pub const ARGS: u32 = 1 << 15;
 /// Tableau dont certains éléments ont un accesseur ou des droits à part : ils sont dans la forme, leur
 /// case reste vide, et tout passe par le chemin général. (Le bit de `DICO`, qui ne sert qu'aux formes.)
 pub const PERCE: u32 = DICO;
+/// Fonction dont `name` et `length` sont des propriétés de sa forme (ou ont été effacées). Même bit.
+pub const POSEE: u32 = DICO;
 /// Tableau gelé.
 pub const FIGE: u32 = 1 << 14;
 

@@ -1106,6 +1106,9 @@ pub fn installer(m: &mut Vm) {
         lier(m, f, p);
     }
     let vide = m.rac[rac::T_VIDE];
+    let pf = m.rac[rac::P_FON];
+    m.definir(pf, m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::LECTURE);
+    m.definir(pf, m.rac[rac::A_NAME], vide, CACHEE | crate::vm::LECTURE);
     let e = m.nom("Error");
     m.definir(m.rac[rac::P_ERR], m.rac[rac::A_NAME], e, CACHEE);
     m.definir(m.rac[rac::P_ERR], m.rac[rac::A_MESSAGE], vide, CACHEE);

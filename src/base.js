@@ -316,4 +316,39 @@
   for (const g in GENRES) if (g !== 'Uint8Clamped') { const [t, ecrire, lire] = GENRES[g]; mettre(DataView.prototype, { ['get' + g](i, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = TAMPON.get(this.buffer).slice(this.byteOffset + i, this.byteOffset + i + t); return lire(le ? l : l.reverse()); }, ['set' + g](i, v, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = ecrire(v), o = TAMPON.get(this.buffer); if (!le) l.reverse(); for (let j = 0; j < t; j++) o[this.byteOffset + i + j] = l[j]; } }); }
 
   mettre(global, { Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, DataView, ...types });
+
+  // ---- `length` des fonctions de base, là où celle qui découle de leur écriture n'est pas la bonne ----
+  for (const [n, liste] of [
+    [0, 'Object.prototype.toString Object.prototype.valueOf Object.prototype.toLocaleString Array.prototype.pop Array.prototype.shift Array.prototype.reverse'],
+    [0, 'Array.prototype.flat Number.prototype.valueOf Number.prototype.toLocaleString Boolean.prototype.toString Boolean.prototype.valueOf Symbol'],
+    [0, 'Symbol.prototype.toString Symbol.prototype.valueOf Symbol.prototype.description:get String.prototype.toUpperCase String.prototype.toLowerCase'],
+    [0, 'String.prototype.toLocaleUpperCase String.prototype.toLocaleLowerCase String.prototype.toString String.prototype.valueOf String.prototype.trim'],
+    [0, 'String.prototype.trimStart String.prototype.trimEnd String.prototype.normalize Math.random Date.now RegExp.prototype.toString RegExp.prototype.source:get'],
+    [0, 'RegExp.prototype.flags:get Error.prototype.toString Map Map.prototype.clear Map.prototype.size:get Set Set.prototype.clear Set.prototype.size:get WeakMap'],
+    [0, 'WeakSet ArrayBuffer.prototype.transfer ArrayBuffer.prototype.transferToFixedLength BigInt.prototype.toString BigInt.prototype.valueOf Int8Array.__proto__'],
+    [1, 'Array.prototype.flatMap Array.prototype.findLast Array.prototype.findLastIndex Date.prototype.setDate Date.prototype.setUTCDate Date.prototype.setMilliseconds'],
+    [1, 'Date.prototype.setUTCMilliseconds Date.prototype.toJSON FinalizationRegistry FinalizationRegistry.prototype.unregister DataView.prototype.getBigInt64'],
+    [1, 'DataView.prototype.getBigUint64 DataView.prototype.getInt8 DataView.prototype.getUint8 DataView.prototype.getInt16 DataView.prototype.getUint16'],
+    [1, 'DataView.prototype.getInt32 DataView.prototype.getUint32 DataView.prototype.getFloat32 DataView.prototype.getFloat64 Int8Array.__proto__.prototype.map'],
+    [1, 'Int8Array.__proto__.prototype.filter Int8Array.__proto__.from'],
+    [2, 'Object.is Object.assign Object.create Object.getOwnPropertyDescriptor Object.setPrototypeOf Object.hasOwn Array.prototype.slice Array.prototype.splice'],
+    [2, 'Array.prototype.copyWithin Array.prototype.toSpliced Number.parseInt String.prototype.slice String.prototype.split String.prototype.substring'],
+    [2, 'String.prototype.substr String.prototype.replace String.prototype.replaceAll Math.max Math.min Math.atan2 Math.pow Math.hypot Math.imul JSON.parse'],
+    [2, 'Reflect.construct Reflect.has Reflect.get Reflect.deleteProperty Reflect.setPrototypeOf Reflect.getOwnPropertyDescriptor Date.prototype.setMonth'],
+    [2, 'Date.prototype.setUTCMonth Date.prototype.setSeconds Date.prototype.setUTCSeconds RegExp RegExp.prototype.compile Error.captureStackTrace AggregateError'],
+    [2, 'Map.prototype.set FinalizationRegistry.prototype.register Promise.prototype.then Proxy DataView.prototype.setBigInt64 DataView.prototype.setBigUint64'],
+    [2, 'DataView.prototype.setInt8 DataView.prototype.setUint8 DataView.prototype.setInt16 DataView.prototype.setUint16 DataView.prototype.setInt32'],
+    [2, 'DataView.prototype.setUint32 DataView.prototype.setFloat32 DataView.prototype.setFloat64 BigInt.asIntN BigInt.asUintN'],
+    [3, 'Object.defineProperty JSON.stringify Reflect.apply Reflect.set Reflect.defineProperty Date.prototype.setFullYear Date.prototype.setUTCFullYear'],
+    [3, 'Date.prototype.setMinutes Date.prototype.setUTCMinutes Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array'],
+    [3, 'Float64Array BigInt64Array BigUint64Array'],
+    [4, 'Date.prototype.setHours Date.prototype.setUTCHours'],
+    [7, 'Date Date.UTC'],
+  ]) for (const chemin of liste.split(' ')) {
+    const [c, acces] = chemin.split(':'), pas = c.split('.'), dernier = pas.pop();
+    let o = global;
+    for (const p of pas) o = p === '__proto__' ? Object.getPrototypeOf(o) : o[p];
+    const f = acces ? Object.getOwnPropertyDescriptor(o, dernier)[acces] : o[dernier];
+    Object.defineProperty(f, 'length', { value: n });
+  }
 })(__interne, globalThis);

@@ -76,6 +76,11 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
             l.push((c, d));
         }
     }
+    if m.t.est(o, k::FON) {
+        // `length` puis `name` en tête, qu'ils soient calculés ou posés.
+        let (a, b) = (m.rac[rac::A_LENGTH], m.rac[rac::A_NAME]);
+        l.sort_by_key(|x| if x.0 == a { 0 } else if x.0 == b { 1 } else { 2 });
+    }
     if perce {
         // Les indices d'abord, dans l'ordre, d'où qu'ils viennent (le tri est stable).
         l.sort_by_key(|x| m.indice(x.0).map_or(u64::MAX, |i| i as u64));
@@ -215,6 +220,9 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
             None => poser_desc(m, x, c, d),
         };
     }
+    if m.t.est(o, k::FON) && (c == m.rac[rac::A_NAME] || c == m.rac[rac::A_LENGTH]) {
+        m.poser_nom_longueur(o);
+    }
     let avant = descripteur(m, o, c)?;
     let (v, dr) = lire_desc(m, d, avant)?;
     match avant {
@@ -324,6 +332,9 @@ pub fn effacer(m: &mut Vm, o: V, x: V) -> Rs<bool> {
             }
             None => effacer(m, c, x),
         };
+    }
+    if m.t.est(o, k::FON) && (x == m.rac[rac::A_NAME] || x == m.rac[rac::A_LENGTH]) {
+        m.poser_nom_longueur(o);
     }
     if m.t.est(o, k::TAB) {
         if x == m.rac[rac::A_LENGTH] || (m.t.l(o, 0) & FIGE != 0 && m.a_propre(o, x)) {
@@ -823,6 +834,9 @@ fn bloquer(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
     }
     let h = m.t.l(x, 0);
     m.t.e(x, 0, h | INEXT | if niveau == 2 && m.t.sorte(x) == k::TAB { FIGE } else { 0 });
+    if m.t.sorte(x) == k::FON {
+        m.poser_nom_longueur(x);
+    }
     if niveau > 0 {
         let sy = m.rac[rac::S_INTERNE];
         m.refaire(x, |c, d| if c == sy { d } else { d | FIXE | if niveau == 2 && d & ACCES == 0 { LECTURE } else { 0 } });
@@ -1026,12 +1040,20 @@ pub fn bind(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     l.extend((1..n).map(|i| a(m, b, n, i)));
     let d = vals_de(m, &l);
     let r = m.fonction_liee(numero("\0liee"), d);
-    let (s, l) = (m.lire(f, m.rac[rac::A_NAME])?, m.lire(f, m.rac[rac::A_LENGTH])?);
-    let s = m.rust(s);
+    // `length` : celle, propre et numérique, de la fonction liée, moins les arguments fournis.
+    let l = if m.a_propre(f, m.rac[rac::A_LENGTH]) { m.lire(f, m.rac[rac::A_LENGTH])? } else { ent(0) };
+    let l = match m.reel_de(l) {
+        Some(x) if !x.is_nan() => (x.trunc() - n.saturating_sub(1) as f64).max(0.0),
+        _ => 0.0,
+    };
+    let l = m.t.nombre(l);
+    m.definir(r, m.rac[rac::A_LENGTH], l, CACHEE | LECTURE);
+    let s = m.lire(f, m.rac[rac::A_NAME])?;
+    let s = if m.t.est_texte(s) { m.rust(s) } else { String::new() };
     let s = m.t.texte(&format!("bound {s}"));
     m.definir(r, m.rac[rac::A_NAME], s, CACHEE | LECTURE);
-    let l = if est_ent(l) { (val_ent(l) - n.saturating_sub(1) as i32).max(0) } else { 0 };
-    m.definir(r, m.rac[rac::A_LENGTH], ent(l), CACHEE);
+    let h = m.t.l(r, 0);
+    m.t.e(r, 0, h | POSEE);
     Ok(r)
 }
 pub fn fon_texte(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {

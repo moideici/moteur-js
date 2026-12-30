@@ -1402,7 +1402,7 @@ impl Vm {
                     }
                     return Some(self.prototype(o));
                 }
-                if cle == self.rac[rac::A_NAME] || cle == self.rac[rac::A_LENGTH] {
+                if (cle == self.rac[rac::A_NAME] || cle == self.rac[rac::A_LENGTH]) && self.t.l(o, 0) & POSEE == 0 {
                     let c = self.t.l(o, 3);
                     if self.propre(o, cle).is_some() {
                         return None;
@@ -1415,6 +1415,44 @@ impl Vm {
                 None
             }
             _ => None,
+        }
+    }
+    /// `name` et `length` d'une fonction sont calculés tant que rien ne les touche ; avant d'écrire,
+    /// de redéfinir ou d'effacer, ils deviennent des propriétés.
+    pub fn poser_nom_longueur(&mut self, f: R) {
+        if self.t.l(f, 0) & POSEE != 0 {
+            return;
+        }
+        for cle in [self.rac[rac::A_LENGTH], self.rac[rac::A_NAME]] {
+            if let Some(v) = self.speciale(f, cle) {
+                self.definir(f, cle, v, CACHEE | LECTURE);
+            }
+        }
+        let h = self.t.l(f, 0);
+        self.t.e(f, 0, h | POSEE);
+    }
+    /// `IsConstructor`.
+    pub fn constructeur(&self, f: V) -> bool {
+        if self.t.est(f, k::PROXY) {
+            return self.constructeur(self.t.l(f, 3));
+        }
+        if !self.t.est(f, k::FON) {
+            return false;
+        }
+        let c = self.t.l(f, 3);
+        if !est_ent(c) {
+            return val_ent(self.t.l(c, 5)) as u32 & (F_FLECHE | F_METHODE | F_GEN | F_ASYNC) == 0;
+        }
+        let id = val_ent(c) as u32;
+        if id >= HOTES {
+            return true;
+        }
+        let n = &natif::NATIFS[id as usize];
+        match n.genre {
+            Genre::Liee => self.constructeur(self.t.l(self.t.l(f, 4), 2)),
+            // `Symbol` et `BigInt` se construisent au sens de la norme, puis refusent `new`.
+            Genre::Js => n.construit() || matches!(n.nom, "Symbol" | "BigInt"),
+            _ => false,
         }
     }
     /// Objet `prototype` d'une fonction, créé au premier besoin.
@@ -1485,6 +1523,7 @@ impl Vm {
                 self.t.ev(o, 6, v);
                 return Ok(INDEF);
             }
+            k::FON if cle == self.rac[rac::A_NAME] || cle == self.rac[rac::A_LENGTH] => self.poser_nom_longueur(o),
             k::PROXY if !self.prive(cle) => {
                 let (c, g) = self.proxy(o)?;
                 let f = self.lire(g, self.rac[rac::A_SET])?;
@@ -2104,6 +2143,9 @@ impl Vm {
             Genre::Construire => {
                 let f = self.pl(bas + 2);
                 let (a, nt) = (if argc > 1 { self.pl(bas + 3) } else { INDEF }, if argc > 2 { self.pl(bas + 4) } else { f });
+                if !self.constructeur(f) || !self.constructeur(nt) {
+                    return Err(self.erreur("TypeError: Reflect.construct : not a constructor"));
+                }
                 self.pw(bas, f);
                 self.pw(bas + 1, INDEF);
                 let m = self.deverser(bas + 2, a)?;

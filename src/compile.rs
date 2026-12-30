@@ -808,7 +808,10 @@ impl<'a> Comp<'a, '_> {
             let r = i as u16 + 1;
             if let Some(e) = &p.initializer {
                 let j = self.emet(Op::SautPasIndef, r, 0, 0);
-                self.vers(e, r)?;
+                match &p.pattern {
+                    BindingPattern::BindingIdentifier(b) => self.nommer_vers(e, &b.name, r)?,
+                    _ => self.vers(e, r)?,
+                }
                 if let BindingPattern::BindingIdentifier(b) = &p.pattern {
                     let l = self.lieux[&b.symbol_id.get().unwrap()];
                     self.ecrire(l, r);
@@ -1348,6 +1351,7 @@ impl<'a> Comp<'a, '_> {
     /// Évalue `e` en donnant `nom` à une fonction anonyme.
     fn nommer(&mut self, e: &'a Expression<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
         match e {
+            Expression::ParenthesizedExpression(p) => self.nommer(&p.expression, nom, d),
             Expression::FunctionExpression(f) if f.id.is_none() => self.fn_expr(f, nom, d),
             Expression::ArrowFunctionExpression(f) => self.fleche(f, nom, d),
             Expression::ClassExpression(c) if c.id.is_none() => self.classe(c, nom),
@@ -2840,7 +2844,7 @@ impl<'a> Comp<'a, '_> {
                 let t = self.reg();
                 self.lire(l, Some(t));
                 let j = self.emet(match op { LogicalOperator::And => Op::SautF, LogicalOperator::Or => Op::SautV, _ => Op::SautPasRien }, t, 0, 0);
-                self.vers(&a.right, t)?;
+                self.nommer_vers(&a.right, &i.name, t)?;
                 self.affecter_nom(i, l, t);
                 self.poser(vec![j])?;
                 return Ok(t);
