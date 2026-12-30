@@ -1106,6 +1106,7 @@ pub fn installer(m: &mut Vm) {
         lier(m, f, p);
     }
     let vide = m.rac[rac::T_VIDE];
+    m.definir(m.rac[rac::P_TXT], m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
     let pf = m.rac[rac::P_FON];
     m.definir(pf, m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::LECTURE);
     m.definir(pf, m.rac[rac::A_NAME], vide, CACHEE | crate::vm::LECTURE);
@@ -1140,6 +1141,10 @@ pub fn installer(m: &mut Vm) {
     }
     for i in [rac::S_INTERNE, rac::S_CHAMPS] {
         m.rac[i] = symbole(m, INDEF, true);
+    }
+    // `Number.prototype` est lui-même le nombre 0 ; de même pour les booléens et les textes.
+    for (p, v) in [(rac::P_NUM, ent(0)), (rac::P_BOOL, FAUX), (rac::P_TXT, vide)] {
+        m.definir(m.rac[p], m.rac[rac::S_INTERNE], v, CACHEE);
     }
     m.rac[rac::GENERIQUES] = m.objet();
     let p = m.rac[rac::P_PROMESSE];

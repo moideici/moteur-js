@@ -475,7 +475,9 @@ ops! {$ m pc r b e i a bb c;
             k::T8 | k::T16 | k::CORDE => 1,
             _ => lent!(),
         };
-        s!(a, ent(l(b, o, n) as i32))
+        let v = l(b, o, n);
+        if v >= 1 << 30 { lent!() }
+        s!(a, ent(v as i32))
     }
     direct lire_el {
         let (o, x) = (g!(bb), g!(c));

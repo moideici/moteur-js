@@ -38,6 +38,8 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
     } else {
         (0, 0)
     };
+    // Un tableau percé peut être bien plus long que ses cases.
+    let n = if m.t.est(o, k::TAB) { n.min(if m.t.l(o, 3) == 0 { 0 } else { m.t.l(m.t.l(o, 3), 1) }) } else { n };
     for i in 0..n {
         if m.t.est_texte(o) || m.el(o, i) != TROU {
             let c = m.txt_ent(i as i32);
@@ -250,17 +252,7 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
                 m.ecrire(o, c, v)?;
             } else {
                 // Accesseur ou droits à part : la propriété rejoint la forme.
-                if i >= m.t.l(o, 4) {
-                    if i > m.t.l(o, 4).saturating_add(1 << 22) {
-                        return Err(m.erreur("RangeError: non géré : tableau trop creux"));
-                    }
-                    m.mettre_el(o, i, TROU);
-                } else if m.el(o, i) != TROU {
-                    m.mettre_el(o, i, TROU);
-                }
-                let h = m.t.l(o, 0);
-                m.t.e(o, 0, h | PERCE);
-                m.redefinir(o, c, v, dr);
+                m.percer(o, i, c, v, dr)?;
             }
         }
         k::FON if c == m.rac[rac::A_PROTOTYPE] => m.t.ev(o, 6, v),

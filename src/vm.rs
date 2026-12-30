@@ -1386,7 +1386,7 @@ impl Vm {
         match self.t.sorte(o) {
             k::TAB => {
                 if cle == self.rac[rac::A_LENGTH] {
-                    return Some(ent(self.t.l(o, 4) as i32));
+                    return Some(self.t.nombre(self.t.l(o, 4) as f64));
                 }
                 if self.t.l(o, 0) & ARGS != 0 && cle == self.rac[rac::S_ITER] {
                     return Some(self.rac[rac::ITER_TAB]);
@@ -1626,9 +1626,32 @@ impl Vm {
         }
         n
     }
+    fn loin(&self, o: R, i: u32) -> bool {
+        let e = self.t.l(o, 3);
+        i > (if e == 0 { 0 } else { self.t.l(e, 1) }).saturating_add(1 << 22)
+    }
+    /// L'élément `i` (de clé `c`) rejoint la forme avec les droits `dr` ; sa case reste vide.
+    pub fn percer(&mut self, o: R, i: u32, c: R, v: V, dr: u32) -> Result<(), ()> {
+        if self.t.l(o, 0) & INEXT != 0 && self.case(self.t.l(o, 1), c).is_none() {
+            return Err(self.lecture_seule(c));
+        }
+        if self.el(o, i) != TROU {
+            self.mettre_el(o, i, TROU);
+        }
+        if i >= self.t.l(o, 4) {
+            self.t.e(o, 4, i + 1);
+        }
+        let h = self.t.l(o, 0);
+        self.t.e(o, 0, h | PERCE);
+        self.redefinir(o, c, v, dr);
+        Ok(())
+    }
     pub fn mettre_el_loin(&mut self, o: R, i: u32, v: V) -> Result<(), ()> {
-        if i > self.t.l(o, 4).saturating_add(1 << 22) {
-            return Err(self.erreur("RangeError: non géré : tableau trop creux"));
+        if self.loin(o, i) {
+            // Très au-delà de ce qui est alloué : une propriété de la forme, et le tableau est percé.
+            let c = self.t.texte(&i.to_string());
+            let c = self.t.atome(c);
+            return self.percer(o, i, c, v, 0);
         }
         self.mettre_el(o, i, v);
         Ok(())
@@ -2105,6 +2128,10 @@ impl Vm {
                 let l = self.tableau(0);
                 (0..self.t.l(c, 1)).for_each(|i| { let v = self.caractere(c, i); self.pousser(l, v) });
                 self.pw(bas + 1, l);
+            } else if !matches!(c, INDEF | NUL) && !self.t.est_objet(c) {
+                // `ToObject` : `length` et indices se lisent alors aussi sur le prototype.
+                let o = objets::emballer(self, c);
+                self.pw(bas + 1, o);
             }
             self.pw(bas, f);
             return self.entrer_(bas, argc, dst);
@@ -2804,7 +2831,7 @@ impl Vm {
                     if est_ref(o) {
                         match self.t.sorte(o) {
                             k::TAB => {
-                                s!(a, ent(self.t.l(o, 4) as i32));
+                                s!(a, self.t.nombre(self.t.l(o, 4) as f64));
                                 continue;
                             }
                             k::T8 | k::T16 | k::CORDE => {
