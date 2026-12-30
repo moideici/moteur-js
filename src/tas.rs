@@ -99,6 +99,8 @@ pub const GLOBAL: u32 = 1 << 13;
 pub const ARGS: u32 = 1 << 15;
 /// Objet (`k::OBJ`) qui emballe un texte : ses caractères sont des propriétés calculées.
 pub const EMBALLE: u32 = ARGS;
+/// Sur une cellule `MAP` : c'est un `Set`.
+pub const ENSEMBLE: u32 = ARGS;
 /// Tableau dont certains éléments ont un accesseur ou des droits à part : ils sont dans la forme, leur
 /// case reste vide, et tout passe par le chemin général. (Le bit de `DICO`, qui ne sert qu'aux formes.)
 pub const PERCE: u32 = DICO;

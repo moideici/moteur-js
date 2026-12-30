@@ -4,6 +4,9 @@
   const { mettre, accesseur, iterateur, suivant } = N;
   const I = Symbol.iterator, A = Symbol.asyncIterator, T = Symbol.toStringTag;
   const PO = Object.prototype, PT = Array.prototype;
+  // Symboles bien connus que le moteur ne crée pas lui-même.
+  const bienConnus = ['match', 'matchAll', 'replace', 'search', 'split', 'species', 'isConcatSpreadable', 'unscopables', 'dispose', 'asyncDispose'];
+  for (let i = 0; i < bienConnus.length; i++) if (!Symbol[bienConnus[i]]) Object.defineProperty(Symbol, bienConnus[i], { value: N.sym('Symbol.' + bienConnus[i]) });
   const marque = (o, n) => Object.defineProperty(o, T, { value: n, configurable: true });
   const fonction = (f) => { if (typeof f !== 'function') throw new TypeError(`${String(f)} is not a function`); return f; };
   const objet = (o) => { if (o === null || typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${String(o)} is not an object`); return o; };
@@ -12,7 +15,6 @@
 
   // ---- itérateurs ----
   const PI = {};
-  mettre(PI, { [I]() { return this; } });
   const parcours = (nom) => { const p = Object.create(PI); mettre(p, { next() { return suivant(this); } }); marque(p, nom); return p; };
   const pTab = parcours('Array Iterator'), pMap = parcours('Map Iterator'), pSet = parcours('Set Iterator'), pTxt = parcours('String Iterator'), pReg = parcours('RegExp String Iterator');
   mettre(PT, { values() { return iterateur(pTab, 0, this); }, keys() { return iterateur(pTab, 1, this); }, entries() { return iterateur(pTab, 2, this); } });
@@ -21,7 +23,7 @@
   mettre(Map.prototype, { entries() { return iterateur(pMap, 3, this); }, keys() { return iterateur(pMap, 4, this); }, values() { return iterateur(pMap, 5, this); } });
   mettre(Map.prototype, { [I]: Map.prototype.entries });
   N.racine('map', Map.prototype.entries);
-  mettre(Set.prototype, { entries() { return iterateur(pSet, 7, this); }, values() { return iterateur(pSet, 4, this); } });
+  mettre(Set.prototype, { entries() { return iterateur(pSet, 7, this); }, values() { return iterateur(pSet, 8, this); } });
   mettre(Set.prototype, { [I]: Set.prototype.values, keys: Set.prototype.values });
   N.racine('set', Set.prototype.values);
   mettre(String.prototype, { [I]() { return iterateur(pTxt, 6, this); } });
@@ -32,73 +34,680 @@
   const tous = String.prototype.matchAll;
   mettre(String.prototype, { matchAll(r) { return iterateur(pReg, 0, tous.call(this, r)); } });
 
+  // ---- aides d'itérateurs ----
+  const appliquer = Reflect.apply, creerPropriete = Reflect.defineProperty, estConstructeur = N.estConstructeur;
+  const estObj = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
+  // Une propriété dont l'écriture n'affecte pas le prototype qui la porte (`SetterThatIgnoresPrototypeProperties`).
+  const reglable = (porteur, cle, lire) => {
+    const d = Object.getOwnPropertyDescriptor({ get x() { return lire(); }, set x(v) {
+      if (!estObj(this)) throw new TypeError('receiver is not an object');
+      if (this === porteur) throw new TypeError('Cannot assign to read only property');
+      if (Object.getOwnPropertyDescriptor(this, cle) === undefined) { if (!creerPropriete(this, cle, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true })) throw new TypeError('Cannot add property'); }
+      else this[cle] = v;
+    } }, 'x');
+    N.nommer(d.get, 'get ' + (typeof cle === 'symbol' ? '[' + cle.description + ']' : cle));
+    N.nommer(d.set, 'set ' + (typeof cle === 'symbol' ? '[' + cle.description + ']' : cle));
+    Object.defineProperty(porteur, cle, { get: d.get, set: d.set, enumerable: false, configurable: true });
+  };
   function Iterator() { if (!new.target || new.target === Iterator) throw new TypeError('Abstract class Iterator not directly constructable'); }
-  Object.defineProperty(Iterator, 'prototype', { value: PI });
+  Object.defineProperty(Iterator, 'prototype', { value: PI, writable: false });
+  reglable(PI, 'constructor', () => Iterator);
+  reglable(PI, T, () => 'Iterator');
+  // Ferme sans masquer l'erreur en cours.
+  const fermerSur = (it, erreur) => { try { const r = it.return; if (r !== undefined && r !== null) appliquer(r, it, []); } catch (e) {} throw erreur; };
+  const fermer = (it) => { const r = it.return; if (r === undefined || r === null) return; const x = appliquer(r, it, []); if (!estObj(x)) throw new TypeError('return() did not return an object'); };
+  const pas = (e) => { const r = appliquer(e.suite, e.it, []); if (!estObj(r)) throw new TypeError('Iterator result is not an object'); return r; };
+  const direct = (it) => ({ it, suite: it.next });
+  const FINI = { __proto__: null };
+  // Objet rendu par les aides : `pas()` produit la valeur suivante ou `FINI` ; `clore()` ferme les sources.
+  class Aide {
+    #pas; #clore; #etat = 0;
+    constructor(pas, clore) { this.#pas = pas; this.#clore = clore; }
+    static suivre(o) {
+      if (!estObj(o) || !(#pas in o)) throw new TypeError('not an iterator helper');
+      if (o.#etat === 2) throw new TypeError('Generator is already running');
+      if (o.#etat === 3) return { value: undefined, done: true };
+      o.#etat = 2;
+      let v;
+      try { v = o.#pas(); } catch (e) { o.#etat = 3; throw e; }
+      if (v === FINI) { o.#etat = 3; return { value: undefined, done: true }; }
+      o.#etat = 1;
+      return { value: v, done: false };
+    }
+    static arreter(o) {
+      if (!estObj(o) || !(#pas in o)) throw new TypeError('not an iterator helper');
+      if (o.#etat === 2) throw new TypeError('Generator is already running');
+      if (o.#etat === 3) return { value: undefined, done: true };
+      const commence = o.#etat === 1;
+      o.#etat = commence ? 2 : 3;
+      try { o.#clore(commence); } finally { o.#etat = 3; }
+      return { value: undefined, done: true };
+    }
+  }
+  const PAide = Aide.prototype;
+  delete PAide.constructor;
+  Object.setPrototypeOf(PAide, PI);
+  mettre(PAide, { next() { return Aide.suivre(this); }, return() { return Aide.arreter(this); } });
+  marque(PAide, 'Iterator Helper');
+  const simple = (e, pasSuivant) => new Aide(pasSuivant, () => fermer(e.it));
+  const ceci = (o) => { if (!estObj(o)) throw new TypeError('Iterator method called on a non-object'); return o; };
+  const rappel = (o, f) => { if (typeof f !== 'function') fermerSur(o, new TypeError('argument is not a function')); return direct(o); };
+  const limite = (o, n) => {
+    let x;
+    try { x = +n; } catch (e) { fermerSur(o, e); }
+    if (x !== x) fermerSur(o, new RangeError('limit is NaN'));
+    x = Math.trunc(x) + 0;
+    if (x < 0 || x !== Infinity && x > 9007199254740991) fermerSur(o, new RangeError('limit is out of range'));
+    return x;
+  };
+  const taille32 = (o, n) => {
+    if (typeof n !== 'number') fermerSur(o, new TypeError('size is not a number'));
+    if (n - n !== 0 || Math.trunc(n) !== n) fermerSur(o, new TypeError('size is not an integer'));
+    if (n < 1 || n > 4294967295) fermerSur(o, new RangeError('size is out of range'));
+  };
+  // `GetIteratorFlattenable` : ce qui s'itère, ou un itérateur déjà.
+  const aplatissable = (v, textes) => {
+    if (!estObj(v) && !(textes && typeof v === 'string')) throw new TypeError('value is not an iterator or iterable');
+    const m = v[I];
+    let it = v;
+    if (m !== undefined && m !== null) { it = appliquer(m, v, []); }
+    if (!estObj(it)) throw new TypeError('iterator is not an object');
+    return direct(it);
+  };
+  const valeurs = (e, chaque) => { let i = 0; for (;;) { const r = pas(e); if (r.done) return FINI; const v = r.value; let x; try { x = chaque(v, i++); } catch (err) { fermerSur(e.it, err); } if (x !== FINI) return x; } };
   mettre(PI, {
-    constructor: Iterator,
-    *map(f) { let i = 0; for (const v of this) yield f(v, i++); },
-    *filter(f) { let i = 0; for (const v of this) if (f(v, i++)) yield v; },
-    *take(n) { if (n > 0) for (const v of this) { yield v; if (--n <= 0) return; } },
-    *drop(n) { for (const v of this) if (n > 0) n--; else yield v; },
-    *flatMap(f) { let i = 0; for (const v of this) yield* f(v, i++); },
-    reduce(f, ...r) { let i = 0, a = r[0], vu = r.length > 0; for (const v of this) { a = vu ? f(a, v, i) : v; vu = true; i++; } if (!vu) throw new TypeError('Reduce of empty iterator with no initial value'); return a; },
-    toArray() { return [...this]; },
-    forEach(f) { let i = 0; for (const v of this) f(v, i++); },
-    some(f) { let i = 0; for (const v of this) if (f(v, i++)) return true; return false; },
-    every(f) { let i = 0; for (const v of this) if (!f(v, i++)) return false; return true; },
-    find(f) { let i = 0; for (const v of this) if (f(v, i++)) return v; },
+    [I]() { return this; },
+    [Symbol.dispose]() { const r = this.return; if (r !== undefined && r !== null) appliquer(r, this, []); },
+    map(mapper) {
+      const e = rappel(ceci(this), mapper);
+      let i = 0;
+      return simple(e, () => { const r = pas(e); if (r.done) return FINI; const v = r.value; try { return mapper(v, i++); } catch (err) { fermerSur(e.it, err); } });
+    },
+    filter(predicate) {
+      const e = rappel(ceci(this), predicate);
+      let i = 0;
+      return simple(e, () => { for (;;) { const r = pas(e); if (r.done) return FINI; const v = r.value; try { if (predicate(v, i++)) return v; } catch (err) { fermerSur(e.it, err); } } });
+    },
+    take(n) {
+      const o = ceci(this);
+      let reste = limite(o, n);
+      const e = direct(o);
+      return simple(e, () => { if (reste === 0) { fermer(e.it); return FINI; } if (reste !== Infinity) reste--; const r = pas(e); return r.done ? FINI : r.value; });
+    },
+    drop(n) {
+      const o = ceci(this);
+      let reste = limite(o, n);
+      const e = direct(o);
+      return simple(e, () => { while (reste > 0) { if (reste !== Infinity) reste--; if (pas(e).done) return FINI; } const r = pas(e); return r.done ? FINI : r.value; });
+    },
+    flatMap(mapper) {
+      const e = rappel(ceci(this), mapper);
+      let i = 0, dedans = null;
+      return new Aide(() => {
+        for (;;) {
+          if (dedans === null) {
+            const r = pas(e);
+            if (r.done) return FINI;
+            const v = r.value;
+            try { dedans = aplatissable(mapper(v, i++), false); } catch (err) { fermerSur(e.it, err); }
+          }
+          let x, fini, valeur;
+          try { x = pas(dedans); fini = x.done; if (!fini) valeur = x.value; } catch (err) { fermerSur(e.it, err); }
+          if (!fini) return valeur;
+          dedans = null;
+        }
+      }, () => { if (dedans !== null) { try { fermer(dedans.it); } catch (err) { fermerSur(e.it, err); } } fermer(e.it); });
+    },
+    reduce(reducer) {
+      const e = rappel(ceci(this), reducer);
+      let acc, i = 0;
+      if (arguments.length > 1) acc = arguments[1];
+      else { const r = pas(e); if (r.done) throw new TypeError('Reduce of empty iterator with no initial value'); acc = r.value; i = 1; }
+      for (;;) { const r = pas(e); if (r.done) return acc; const v = r.value; try { acc = reducer(acc, v, i++); } catch (err) { fermerSur(e.it, err); } }
+    },
+    toArray() { const e = direct(ceci(this)), l = []; let k = 0; for (;;) { const r = pas(e); if (r.done) return l; creerPropriete(l, k++, { __proto__: null, value: r.value, writable: true, enumerable: true, configurable: true }); } },
+    forEach(procedure) { const e = rappel(ceci(this), procedure); valeurs(e, (v, i) => { procedure(v, i); return FINI; }); },
+    some(predicate) { const e = rappel(ceci(this), predicate); return valeurs(e, (v, i) => { if (!predicate(v, i)) return FINI; fermer(e.it); return true; }) === true; },
+    every(predicate) { const e = rappel(ceci(this), predicate); return valeurs(e, (v, i) => { if (predicate(v, i)) return FINI; fermer(e.it); return false; }) !== false; },
+    find(predicate) { const e = rappel(ceci(this), predicate); const x = valeurs(e, (v, i) => { if (!predicate(v, i)) return FINI; fermer(e.it); return v; }); return x === FINI ? undefined : x; },
+    includes(searchElement) {
+      const o = ceci(this), s = (arguments.length > 1 ? arguments[1] : undefined);
+      let saut = 0;
+      if (s !== undefined) {
+        if (typeof s !== 'number' || (s !== s) || (s - s === 0 && Math.trunc(s) !== s)) fermerSur(o, new TypeError('skippedElements is not an integer'));
+        saut = s;
+      }
+      if (saut < 0 || (saut !== Infinity && saut > 9007199254740991)) fermerSur(o, new RangeError('skippedElements is out of range'));
+      const e = direct(o);
+      for (;;) {
+        const r = pas(e);
+        if (r.done) return false;
+        const v = r.value;
+        if (saut > 0) { if (saut !== Infinity) saut--; }
+        else if (v === searchElement || v !== v && searchElement !== searchElement) { fermer(e.it); return true; }
+      }
+    },
+    join(separator) {
+      const o = ceci(this), s = separator;
+      let sep = ',';
+      if (s !== undefined) { try { sep = `${s}`; } catch (err) { fermerSur(o, err); } }
+      const e = direct(o);
+      let texte = '', premier = true;
+      for (;;) {
+        const r = pas(e);
+        if (r.done) return texte;
+        const v = r.value;
+        if (!premier) texte += sep;
+        premier = false;
+        if (v !== undefined && v !== null) { try { texte += `${v}`; } catch (err) { fermerSur(e.it, err); } }
+      }
+    },
+    chunks(chunkSize) {
+      const o = ceci(this);
+      taille32(o, chunkSize);
+      const e = direct(o);
+      let fini = false;
+      return simple(e, () => {
+        if (fini) return FINI;
+        const l = [];
+        for (;;) {
+          const r = pas(e);
+          if (r.done) { fini = true; return l.length ? l : FINI; }
+          creerPropriete(l, l.length, { __proto__: null, value: r.value, writable: true, enumerable: true, configurable: true });
+          if (l.length === chunkSize) return l;
+        }
+      });
+    },
+    windows(windowSize) {
+      const o = ceci(this);
+      taille32(o, windowSize);
+      let mode = (arguments.length > 1 ? arguments[1] : undefined);
+      if (mode === undefined) mode = 'only-full';
+      if (mode !== 'only-full' && mode !== 'allow-partial') fermerSur(o, new TypeError('invalid undersized option'));
+      const e = direct(o);
+      let tampon = [], fini = false, rendu = false;
+      return simple(e, () => {
+        if (fini) return FINI;
+        for (;;) {
+          const r = pas(e);
+          if (r.done) { fini = true; return mode === 'allow-partial' && !rendu && tampon.length ? tampon : FINI; }
+          if (tampon.length === windowSize) appliquer(oter, tampon, []);
+          appliquer(ajouter, tampon, [r.value]);
+          if (tampon.length === windowSize) { rendu = true; return appliquer(copie, tampon, []); }
+        }
+      });
+    },
   });
-  mettre(Iterator, { from(o) { const f = o[I]; const it = f ? f.call(o) : o; return it instanceof Iterator ? it : (function* () { for (;;) { const r = it.next(); if (r.done) return r.value; yield r.value; } })(); } });
+  const ajouter = PT.push, oter = PT.shift, copie = PT.slice;
+
+  class Enveloppe {
+    #e;
+    constructor(e) { this.#e = e; }
+    static source(o) { if (!estObj(o) || !(#e in o)) throw new TypeError('not a wrapped iterator'); return o.#e; }
+  }
+  const PEnveloppe = Enveloppe.prototype;
+  delete PEnveloppe.constructor;
+  Object.setPrototypeOf(PEnveloppe, PI);
+  mettre(PEnveloppe, {
+    next() { const e = Enveloppe.source(this); return appliquer(e.suite, e.it, []); },
+    return() { const e = Enveloppe.source(this), r = e.it.return; return r === undefined || r === null ? { value: undefined, done: true } : appliquer(r, e.it, []); },
+  });
+  // Ferme à rebours, la première erreur l'emportant.
+  const fermerTout = (l, erreur, leve) => { for (let i = l.length - 1; i >= 0; i--) if (l[i] !== null) { try { fermer(l[i].it); } catch (e) { if (!leve) { leve = true; erreur = e; } } } if (leve) throw erreur; };
+  const groupes = (sources, mode, bourrage, construire) => {
+    const n = sources.length;
+    let ouverts = n;
+    return new Aide(() => {
+      if (n === 0) return FINI;
+      const res = [];
+      for (let i = 0; i < n; i++) {
+        const e = sources[i];
+        if (e === null) { res[i] = bourrage[i]; continue; }
+        let r, fini, v;
+        try { r = pas(e); fini = r.done; if (!fini) v = r.value; } catch (err) { sources[i] = null; fermerTout(sources, err, true); }
+        if (fini) {
+          sources[i] = null; ouverts--;
+          if (mode === 'shortest') { fermerTout(sources); return FINI; }
+          if (mode === 'strict') {
+            if (i !== 0) fermerTout(sources, new TypeError('iterators have different lengths'), true);
+            for (let k = 1; k < n; k++) {
+              let x, f;
+              try { x = pas(sources[k]); f = x.done; } catch (err) { sources[k] = null; fermerTout(sources, err, true); }
+              if (f) sources[k] = null; else fermerTout(sources, new TypeError('iterators have different lengths'), true);
+            }
+            return FINI;
+          }
+          if (ouverts === 0) return FINI;
+          res[i] = bourrage[i];
+          continue;
+        }
+        res[i] = v;
+      }
+      return construire(res);
+    }, () => fermerTout(sources));
+  };
+  const reglagesZip = (o) => {
+    if (o !== undefined && !estObj(o)) throw new TypeError('options must be an object');
+    let mode = o === undefined ? undefined : o.mode;
+    if (mode === undefined) mode = 'shortest';
+    if (mode !== 'shortest' && mode !== 'longest' && mode !== 'strict') throw new TypeError('invalid mode');
+    let bourrage = undefined;
+    if (mode === 'longest' && o !== undefined) { bourrage = o.padding; if (bourrage !== undefined && !estObj(bourrage)) throw new TypeError('padding must be an object'); }
+    return [mode, bourrage];
+  };
+  mettre(Iterator, {
+    from(o) {
+      const e = aplatissable(o, true);
+      let p = e.it;
+      while (p !== null && (p = Object.getPrototypeOf(p)) !== null) if (p === PI) return e.it;
+      return new Enveloppe(e);
+    },
+    concat() {
+      const l = [];
+      for (let i = 0; i < arguments.length; i++) {
+        const item = arguments[i];
+        if (!estObj(item)) throw new TypeError('item is not an object');
+        const m = item[I];
+        if (typeof m !== 'function') throw new TypeError('item is not iterable');
+        appliquer(ajouter, l, [[item, m]]);
+      }
+      let k = 0, dedans = null;
+      return new Aide(() => {
+        for (;;) {
+          if (dedans === null) {
+            if (k === l.length) return FINI;
+            const [item, m] = l[k++];
+            const it = appliquer(m, item, []);
+            if (!estObj(it)) throw new TypeError('iterator is not an object');
+            dedans = direct(it);
+          }
+          const r = pas(dedans);
+          if (!r.done) return r.value;
+          dedans = null;
+        }
+      }, () => { if (dedans !== null) fermer(dedans.it); });
+    },
+    zip(iterables) {
+      if (!estObj(iterables)) throw new TypeError('iterables is not an object');
+      const [mode, option] = reglagesZip((arguments.length > 1 ? arguments[1] : undefined));
+      const sources = [], bourrage = [];
+      const entree = aplatissable(iterables, false);
+      for (;;) {
+        let r, fini, v;
+        try { r = pas(entree); fini = r.done; if (!fini) v = r.value; } catch (err) { fermerTout(sources, err, true); }
+        if (fini) break;
+        try { appliquer(ajouter, sources, [aplatissable(v, false)]); } catch (err) { fermerTout([entree, ...sources], err, true); }
+      }
+      const n = sources.length;
+      if (mode === 'longest') {
+        for (let i = 0; i < n; i++) bourrage[i] = undefined;
+        if (option !== undefined) {
+          let e, fini = false;
+          try {
+            if (typeof option[I] !== 'function') throw new TypeError('padding is not iterable');
+            e = aplatissable(option, false);
+            for (let i = 0; i < n; i++) {
+              if (fini) break;
+              const r = pas(e);
+              if (r.done) fini = true; else bourrage[i] = r.value;
+            }
+            if (!fini) fermer(e.it);
+          } catch (err) { fermerTout(sources, err, true); }
+        }
+      }
+      return groupes(sources, mode, bourrage, (res) => res);
+    },
+    zipKeyed(iterables) {
+      if (!estObj(iterables)) throw new TypeError('iterables is not an object');
+      const [mode, option] = reglagesZip((arguments.length > 1 ? arguments[1] : undefined));
+      const sources = [], cles = [], bourrage = [];
+      try {
+        for (const c of Reflect.ownKeys(iterables)) {
+          const d = Reflect.getOwnPropertyDescriptor(iterables, c);
+          if (d === undefined || !d.enumerable) continue;
+          const v = iterables[c];
+          if (v !== undefined) { const s = aplatissable(v, false); appliquer(ajouter, cles, [c]); appliquer(ajouter, sources, [s]); }
+        }
+        if (mode === 'longest') for (let i = 0; i < cles.length; i++) bourrage[i] = option === undefined ? undefined : option[cles[i]];
+      } catch (err) { fermerTout(sources, err, true); }
+      return groupes(sources, mode, bourrage, (res) => {
+        const o = Object.create(null);
+        for (let i = 0; i < cles.length; i++) creerPropriete(o, cles[i], { __proto__: null, value: res[i], writable: true, enumerable: true, configurable: true });
+        return o;
+      });
+    },
+  });
   const PG = N.racine('gen');
   Object.setPrototypeOf(PG, PI);
   marque(PG, 'Generator');
 
   // ---- tableaux ----
-  const aplatir = (r, o, d) => { for (let i = 0, n = longueur(o); i < n; i++) if (i in o) { const v = o[i]; if (d > 0 && Array.isArray(v)) aplatir(r, v, d - 1); else r.push(v); } return r; };
-  mettre(PT, {
-    at(i) { i = Math.trunc(i) || 0; return this[i < 0 ? longueur(this) + i : i]; },
-    flat(d) { return aplatir([], this, d === undefined ? 1 : Math.trunc(d) || 0); },
-    flatMap(f, t) { const r = []; for (let i = 0, n = longueur(this); i < n; i++) if (i in this) { const v = f.call(t, this[i], i, this); if (Array.isArray(v)) aplatir(r, v, 0); else r.push(v); } return r; },
-    reduceRight(f, ...r) { let i = longueur(this) - 1, a = r[0]; if (!r.length) { while (i >= 0 && !(i in this)) i--; if (i < 0) throw new TypeError('Reduce of empty array with no initial value'); a = this[i--]; } for (; i >= 0; i--) if (i in this) a = f(a, this[i], i, this); return a; },
-    findLast(f, t) { for (let i = longueur(this) - 1; i >= 0; i--) { const v = this[i]; if (f.call(t, v, i, this)) return v; } },
-    findLastIndex(f, t) { for (let i = longueur(this) - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
-    copyWithin(c, d, f) { const n = longueur(this), l = PT.slice.call(this, borne(d, n, 0), borne(f, n, n)); c = borne(c, n, 0); for (let i = 0; i < l.length && c + i < n; i++) this[c + i] = l[i]; return this; },
-    toSorted(f) { return Array.from(this).sort(f); },
-    toReversed() { return Array.from(this).reverse(); },
-    toSpliced(...a) { const l = Array.from(this); l.splice(...a); return l; },
-    with(i, v) { const l = Array.from(this), n = l.length; i = Math.trunc(i) || 0; if (i < 0) i += n; if (i < 0 || i >= n) throw new RangeError('Invalid index : ' + i); l[i] = v; return l; },
-    toString() { return typeof this.join === 'function' ? this.join() : PO.toString.call(this); },
-    toLocaleString() { return PT.map.call(this, (v) => v == null ? '' : v.toLocaleString()).join(); },
-  });
-  mettre(Array, { of(...l) { return l; } });
-  Object.defineProperty(Array, Symbol.species ??= undefined, { get() { return this; }, configurable: true });
-  // Les mêmes méthodes pour ce qui ressemble à un tableau : listes de nœuds, proxys, `arguments`.
-  N.racine('generiques', {
-    push(...l) { let n = longueur(this); for (const v of l) this[n++] = v; return this.length = n; },
-    pop() { const n = longueur(this); if (!n) { this.length = 0; return; } const v = this[n - 1]; delete this[n - 1]; this.length = n - 1; return v; },
-    shift() { const n = longueur(this); if (!n) { this.length = 0; return; } const v = this[0]; for (let i = 1; i < n; i++) if (i in this) this[i - 1] = this[i]; else delete this[i - 1]; delete this[n - 1]; this.length = n - 1; return v; },
-    unshift(...l) { const n = longueur(this), k = l.length; if (k) for (let i = n - 1; i >= 0; i--) if (i in this) this[i + k] = this[i]; else delete this[i + k]; for (let i = 0; i < k; i++) this[i] = l[i]; return this.length = n + k; },
-    splice(d, c, ...l) { const n = longueur(this), a = arguments.length; d = borne(d, n, 0); c = a === 0 ? 0 : a === 1 ? n - d : Math.min(Math.max(Math.trunc(c) || 0, 0), n - d); const r = [], k = l.length; for (let i = 0; i < c; i++) if (d + i in this) r[i] = this[d + i]; r.length = c;
-      if (k < c) { for (let i = d; i < n - c; i++) if (i + c in this) this[i + k] = this[i + c]; else delete this[i + k]; for (let i = n; i > n - c + k; i--) delete this[i - 1]; }
-      else if (k > c) for (let i = n - c; i > d; i--) if (i + c - 1 in this) this[i + k - 1] = this[i + c - 1]; else delete this[i + k - 1];
-      for (let i = 0; i < k; i++) this[d + i] = l[i]; this.length = n - c + k; return r; },
-    slice(d, f) { const n = longueur(this), r = []; f = borne(f, n, n); d = borne(d, n, 0); for (let i = d; i < f; i++) if (i in this) r[i - d] = this[i]; r.length = Math.max(f - d, 0); return r; },
-    concat(...l) { return (Array.isArray(this) ? Array.from(this) : [this]).concat(...l.map((x) => Array.isArray(x) ? Array.from(x) : [x])); },
-    indexOf(v, d) { const n = longueur(this); for (let i = borne(d, n, 0); i < n; i++) if (i in this && this[i] === v) return i; return -1; },
-    lastIndexOf(v) { for (let i = longueur(this) - 1; i >= 0; i--) if (i in this && this[i] === v) return i; return -1; },
-    includes(v) { for (let i = 0, n = longueur(this); i < n; i++) { const x = this[i]; if (x === v || x !== x && v !== v) return true; } return false; },
-    fill(v, d, f) { const n = longueur(this); f = borne(f, n, n); for (let i = borne(d, n, 0); i < f; i++) this[i] = v; return this; },
-    sort(f) { const l = PT.slice.call(this).sort(f), n = longueur(this); for (let i = 0; i < n; i++) if (i in l) this[i] = l[i]; else delete this[i]; return this; },
-    join(s) { let r = ''; s = s === undefined ? ',' : String(s); for (let i = 0, n = longueur(this); i < n; i++) { const v = this[i]; r += (i ? s : '') + (v == null ? '' : v); } return r; },
-    reverse() { const l = PT.slice.call(this).reverse(); for (let i = 0; i < l.length; i++) if (i in l) this[i] = l[i]; else delete this[i]; return this; },
-    map(f, t) { fonction(f); const n = longueur(this), r = []; r.length = n; for (let i = 0; i < n; i++) if (i in this) r[i] = f.call(t, this[i], i, this); return r; },
-    filter(f, t) { fonction(f); const r = []; for (let i = 0, n = longueur(this); i < n; i++) if (i in this) { const v = this[i]; if (f.call(t, v, i, this)) r.push(v); } return r; },
-    forEach(f, t) { fonction(f); for (let i = 0, n = longueur(this); i < n; i++) if (i in this) f.call(t, this[i], i, this); },
-    reduce(f, ...r) { fonction(f); let i = 0, a = r[0]; const n = longueur(this); if (!r.length) { while (i < n && !(i in this)) i++; if (i >= n) throw new TypeError('Reduce of empty array with no initial value'); a = this[i++]; } for (; i < n; i++) if (i in this) a = f(a, this[i], i, this); return a; },
-    some(f, t) { fonction(f); for (let i = 0, n = longueur(this); i < n; i++) if (i in this && f.call(t, this[i], i, this)) return true; return false; },
-    every(f, t) { fonction(f); for (let i = 0, n = longueur(this); i < n; i++) if (i in this && !f.call(t, this[i], i, this)) return false; return true; },
-    find(f, t) { fonction(f); for (let i = 0, n = longueur(this); i < n; i++) { const v = this[i]; if (f.call(t, v, i, this)) return v; } },
-    findIndex(f, t) { fonction(f); for (let i = 0, n = longueur(this); i < n; i++) if (f.call(t, this[i], i, this)) return i; return -1; },
+  // Les méthodes natives servent les tableaux ordinaires ; celles-ci, écrites d'après la norme, servent
+  // tout le reste (listes de nœuds, proxys, `arguments`, sous-classes) et les méthodes plus rares.
+  const construireAvec = Reflect.construct, estTableau = Array.isArray, objetDe = Object;
+  const entierRelatif = (v) => { v = +v; return v !== v ? 0 : Math.trunc(v) + 0; };
+  const enObjet = (o) => { if (o === null || o === undefined) throw new TypeError('Cannot convert undefined or null to object'); return objetDe(o); };
+  const taille53 = (o) => { const n = Math.trunc(+o.length); return n > 0 ? (n < 9007199254740991 ? n : 9007199254740991) : 0; };
+  const borneRelative = (v, n) => { const x = entierRelatif(v); return x < 0 ? (n + x > 0 ? n + x : 0) : x < n ? x : n; };
+  const trop = () => { throw new TypeError('Array length exceeds 2**53 - 1'); };
+  const definir = (A, k, v) => { if (!creerPropriete(A, k, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true })) throw new TypeError('Cannot define property ' + k); };
+  const retirer = (O, k) => { if (!delete O[k]) throw new TypeError('Cannot delete property ' + k); };
+  const tableauDe = (n) => { if (n > 4294967295) throw new RangeError('Invalid array length'); return new Array(n); };
+  // `ArraySpeciesCreate` : `undefined` pour un tableau ordinaire, que l'appelant crée lui-même.
+  const especeTableau = (O) => {
+    if (!estTableau(O)) return undefined;
+    let C = O.constructor;
+    if (C !== Array && estConstructeur(C) && N.autreRoyaume(C)) C = undefined;
+    if (C !== null && (typeof C === 'object' || typeof C === 'function')) { C = C[Symbol.species]; if (C === null) C = undefined; }
+    if (C === undefined || C === Array) return undefined;
+    if (!estConstructeur(C)) throw new TypeError('Species is not a constructor');
+    return C;
+  };
+  const comparerDefaut = (x, y) => { const a = `${x}`, b = `${y}`; return a < b ? -1 : a > b ? 1 : 0; };
+  const aplatir = (cible, source, n, depart, profondeur, f, t) => {
+    let vers = depart;
+    for (let k = 0; k < n; k++) {
+      if (!(k in source)) continue;
+      let v = source[k];
+      if (f !== undefined) v = appliquer(f, t, [v, k, source]);
+      if (profondeur > 0 && estTableau(v)) vers = aplatir(cible, v, taille53(v), vers, profondeur - 1);
+      else { if (vers >= 9007199254740991) trop(); definir(cible, vers, v); vers++; }
+    }
+    return vers;
+  };
+  const M = {
+    at(index) { const O = enObjet(this), n = taille53(O); let k = entierRelatif(index); if (k < 0) k += n; return k < 0 || k >= n ? undefined : O[k]; },
+    concat() {
+      const O = enObjet(this), C = especeTableau(O), A = C === undefined ? [] : new C(0);
+      let n = 0;
+      for (let i = -1; i < arguments.length; i++) {
+        const E = i < 0 ? O : arguments[i];
+        let etale = false;
+        if (E !== null && (typeof E === 'object' || typeof E === 'function')) { const s = E[Symbol.isConcatSpreadable]; etale = s !== undefined ? !!s : estTableau(E); }
+        if (etale) {
+          const l = taille53(E);
+          if (n + l > 9007199254740991) trop();
+          for (let k = 0; k < l; k++, n++) if (k in E) definir(A, n, E[k]);
+        } else { if (n >= 9007199254740991) trop(); definir(A, n++, E); }
+      }
+      A.length = n;
+      return A;
+    },
+    copyWithin(target, start) {
+      const O = enObjet(this), n = taille53(O), fin = (arguments.length > 2 ? arguments[2] : undefined);
+      let vers = borneRelative(target, n), de = borneRelative(start, n);
+      const f = fin === undefined ? n : borneRelative(fin, n);
+      let compte = Math.min(f - de, n - vers), pas = 1;
+      if (de < vers && vers < de + compte) { pas = -1; de += compte - 1; vers += compte - 1; }
+      for (; compte > 0; compte--, de += pas, vers += pas) if (de in O) O[vers] = O[de]; else retirer(O, vers);
+      return O;
+    },
+    every(callbackfn) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let k = 0; k < n; k++) if (k in O && !appliquer(callbackfn, t, [O[k], k, O])) return false; return true; },
+    fill(value) {
+      const O = enObjet(this), n = taille53(O), d = (arguments.length > 1 ? arguments[1] : undefined), f = (arguments.length > 2 ? arguments[2] : undefined);
+      let k = borneRelative(d, n);
+      const fin = f === undefined ? n : borneRelative(f, n);
+      for (; k < fin; k++) O[k] = value;
+      return O;
+    },
+    filter(callbackfn) {
+      const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined);
+      fonction(callbackfn);
+      const C = especeTableau(O), A = C === undefined ? [] : new C(0);
+      let vers = 0;
+      for (let k = 0; k < n; k++) if (k in O) { const v = O[k]; if (appliquer(callbackfn, t, [v, k, O])) definir(A, vers++, v); }
+      return A;
+    },
+    find(predicate) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let k = 0; k < n; k++) { const v = O[k]; if (appliquer(predicate, t, [v, k, O])) return v; } },
+    findIndex(predicate) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let k = 0; k < n; k++) if (appliquer(predicate, t, [O[k], k, O])) return k; return -1; },
+    findLast(predicate) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let k = n - 1; k >= 0; k--) { const v = O[k]; if (appliquer(predicate, t, [v, k, O])) return v; } },
+    findLastIndex(predicate) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let k = n - 1; k >= 0; k--) if (appliquer(predicate, t, [O[k], k, O])) return k; return -1; },
+    flat() {
+      const O = enObjet(this), n = taille53(O), d = arguments[0];
+      let p = 1;
+      if (d !== undefined) { p = entierRelatif(d); if (p < 0) p = 0; }
+      const C = especeTableau(O), A = C === undefined ? [] : new C(0);
+      aplatir(A, O, n, 0, p);
+      return A;
+    },
+    flatMap(mapperFunction) {
+      const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined);
+      fonction(mapperFunction);
+      const C = especeTableau(O), A = C === undefined ? [] : new C(0);
+      aplatir(A, O, n, 0, 1, mapperFunction, t);
+      return A;
+    },
+    forEach(callbackfn) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let k = 0; k < n; k++) if (k in O) appliquer(callbackfn, t, [O[k], k, O]); },
+    includes(searchElement) {
+      const O = enObjet(this), n = taille53(O);
+      if (n === 0) return false;
+      let k = entierRelatif((arguments.length > 1 ? arguments[1] : undefined));
+      if (k === Infinity) return false;
+      if (k < 0) { k = n + k; if (k < 0) k = 0; }
+      for (; k < n; k++) { const x = O[k]; if (x === searchElement || x !== x && searchElement !== searchElement) return true; }
+      return false;
+    },
+    indexOf(searchElement) {
+      const O = enObjet(this), n = taille53(O);
+      if (n === 0) return -1;
+      let k = entierRelatif((arguments.length > 1 ? arguments[1] : undefined));
+      if (k === Infinity) return -1;
+      if (k < 0) { k = n + k; if (k < 0) k = 0; }
+      for (; k < n; k++) if (k in O && O[k] === searchElement) return k;
+      return -1;
+    },
+    join(separator) {
+      const O = enObjet(this), n = taille53(O), s = separator === undefined ? ',' : `${separator}`;
+      let r = '';
+      for (let k = 0; k < n; k++) { if (k > 0) r += s; const v = O[k]; if (v !== undefined && v !== null) r += `${v}`; }
+      return r;
+    },
+    lastIndexOf(searchElement) {
+      const O = enObjet(this), n = taille53(O);
+      if (n === 0) return -1;
+      let k = arguments.length > 1 ? entierRelatif((arguments.length > 1 ? arguments[1] : undefined)) : n - 1;
+      if (k === -Infinity) return -1;
+      k = k >= 0 ? (k < n - 1 ? k : n - 1) : n + k;
+      for (; k >= 0; k--) if (k in O && O[k] === searchElement) return k;
+      return -1;
+    },
+    map(callbackfn) {
+      const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined);
+      fonction(callbackfn);
+      const C = especeTableau(O), A = C === undefined ? tableauDe(n) : new C(n);
+      for (let k = 0; k < n; k++) if (k in O) definir(A, k, appliquer(callbackfn, t, [O[k], k, O]));
+      return A;
+    },
+    pop() {
+      const O = enObjet(this), n = taille53(O);
+      if (n === 0) { O.length = 0; return undefined; }
+      const v = O[n - 1];
+      retirer(O, n - 1);
+      O.length = n - 1;
+      return v;
+    },
+    push(item) {
+      const O = enObjet(this);
+      let n = taille53(O);
+      if (n + arguments.length > 9007199254740991) trop();
+      for (let i = 0; i < arguments.length; i++) O[n++] = arguments[i];
+      O.length = n;
+      return n;
+    },
+    reduce(callbackfn) {
+      const O = enObjet(this), n = taille53(O);
+      fonction(callbackfn);
+      let k = 0, acc;
+      if (arguments.length > 1) acc = arguments[1];
+      else { while (k < n && !(k in O)) k++; if (k >= n) throw new TypeError('Reduce of empty array with no initial value'); acc = O[k++]; }
+      for (; k < n; k++) if (k in O) acc = callbackfn(acc, O[k], k, O);
+      return acc;
+    },
+    reduceRight(callbackfn) {
+      const O = enObjet(this), n = taille53(O);
+      fonction(callbackfn);
+      let k = n - 1, acc;
+      if (arguments.length > 1) acc = arguments[1];
+      else { while (k >= 0 && !(k in O)) k--; if (k < 0) throw new TypeError('Reduce of empty array with no initial value'); acc = O[k--]; }
+      for (; k >= 0; k--) if (k in O) acc = callbackfn(acc, O[k], k, O);
+      return acc;
+    },
+    reverse() {
+      const O = enObjet(this), n = taille53(O), moitie = Math.floor(n / 2);
+      for (let bas = 0; bas < moitie; bas++) {
+        const haut = n - bas - 1;
+        const aBas = bas in O, vBas = aBas ? O[bas] : undefined, aHaut = haut in O, vHaut = aHaut ? O[haut] : undefined;
+        if (aHaut) O[bas] = vHaut; else if (aBas) retirer(O, bas);
+        if (aBas) O[haut] = vBas; else if (aHaut) retirer(O, haut);
+      }
+      return O;
+    },
+    shift() {
+      const O = enObjet(this), n = taille53(O);
+      if (n === 0) { O.length = 0; return undefined; }
+      const premier = O[0];
+      for (let k = 1; k < n; k++) if (k in O) O[k - 1] = O[k]; else retirer(O, k - 1);
+      retirer(O, n - 1);
+      O.length = n - 1;
+      return premier;
+    },
+    slice(start, end) {
+      const O = enObjet(this), n = taille53(O);
+      let k = borneRelative(start, n);
+      const fin = end === undefined ? n : borneRelative(end, n), compte = fin > k ? fin - k : 0;
+      const C = especeTableau(O), A = C === undefined ? tableauDe(compte) : new C(compte);
+      let i = 0;
+      for (; k < fin; k++, i++) if (k in O) definir(A, i, O[k]);
+      A.length = i;
+      return A;
+    },
+    some(callbackfn) { const O = enObjet(this), n = taille53(O), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let k = 0; k < n; k++) if (k in O && appliquer(callbackfn, t, [O[k], k, O])) return true; return false; },
+    sort(comparefn) {
+      if (comparefn !== undefined && typeof comparefn !== 'function') throw new TypeError('The comparison function must be either a function or undefined');
+      const O = enObjet(this), n = taille53(O), l = [];
+      let c = 0;
+      for (let k = 0; k < n; k++) if (k in O) definir(l, c++, O[k]);
+      appliquer(trierNatif, l, [comparefn]);
+      let k = 0;
+      for (; k < c; k++) O[k] = l[k];
+      for (; k < n; k++) retirer(O, k);
+      return O;
+    },
+    splice(start, deleteCount) {
+      const O = enObjet(this), n = taille53(O), a = arguments.length, d = borneRelative(start, n);
+      let c = 0, ajouts = 0;
+      if (a === 1) c = n - d;
+      else if (a > 1) { ajouts = a - 2; c = entierRelatif(deleteCount); c = c < 0 ? 0 : c > n - d ? n - d : c; }
+      if (n + ajouts - c > 9007199254740991) trop();
+      const C = especeTableau(O), A = C === undefined ? tableauDe(c) : new C(c);
+      for (let k = 0; k < c; k++) if (d + k in O) definir(A, k, O[d + k]);
+      A.length = c;
+      if (ajouts < c) {
+        for (let k = d; k < n - c; k++) if (k + c in O) O[k + ajouts] = O[k + c]; else retirer(O, k + ajouts);
+        for (let k = n; k > n - c + ajouts; k--) retirer(O, k - 1);
+      } else if (ajouts > c) {
+        for (let k = n - c; k > d; k--) if (k + c - 1 in O) O[k + ajouts - 1] = O[k + c - 1]; else retirer(O, k + ajouts - 1);
+      }
+      for (let i = 0; i < ajouts; i++) O[d + i] = arguments[i + 2];
+      O.length = n - c + ajouts;
+      return A;
+    },
+    toLocaleString() {
+      const O = enObjet(this), n = taille53(O);
+      let r = '';
+      for (let k = 0; k < n; k++) { if (k > 0) r += ','; const v = O[k]; if (v !== undefined && v !== null) r += `${v.toLocaleString()}`; }
+      return r;
+    },
+    toReversed() { const O = enObjet(this), n = taille53(O), A = tableauDe(n); for (let k = 0; k < n; k++) definir(A, k, O[n - 1 - k]); return A; },
+    toSorted(comparefn) {
+      if (comparefn !== undefined && typeof comparefn !== 'function') throw new TypeError('The comparison function must be either a function or undefined');
+      const O = enObjet(this), n = taille53(O), A = tableauDe(n);
+      for (let k = 0; k < n; k++) definir(A, k, O[k]);
+      appliquer(trierNatif, A, [comparefn]);
+      return A;
+    },
+    toSpliced(start, skipCount) {
+      const O = enObjet(this), n = taille53(O), a = arguments.length, d = borneRelative(start, n);
+      let c = 0, ajouts = 0;
+      if (a === 1) c = n - d;
+      else if (a > 1) { ajouts = a - 2; c = entierRelatif(skipCount); c = c < 0 ? 0 : c > n - d ? n - d : c; }
+      const l = n + ajouts - c;
+      if (l > 9007199254740991) trop();
+      const A = tableauDe(l);
+      let i = 0;
+      for (; i < d; i++) definir(A, i, O[i]);
+      for (let k = 2; k < a; k++) definir(A, i++, arguments[k]);
+      for (let r = d + c; i < l; i++, r++) definir(A, i, O[r]);
+      return A;
+    },
+    toString() { const O = enObjet(this), j = O.join; return appliquer(typeof j === 'function' ? j : PO.toString, O, []); },
+    unshift(item) {
+      const O = enObjet(this), n = taille53(O), a = arguments.length;
+      if (a > 0) {
+        if (n + a > 9007199254740991) trop();
+        for (let k = n; k > 0; k--) if (k - 1 in O) O[k + a - 1] = O[k - 1]; else retirer(O, k + a - 1);
+        for (let i = 0; i < a; i++) O[i] = arguments[i];
+      }
+      O.length = n + a;
+      return n + a;
+    },
+    with(index, value) {
+      const O = enObjet(this), n = taille53(O), i = entierRelatif(index), k = i >= 0 ? i : n + i;
+      if (k >= n || k < 0) throw new RangeError('Invalid index');
+      const A = tableauDe(n);
+      for (let j = 0; j < n; j++) definir(A, j, j === k ? value : O[j]);
+      return A;
+    },
+  };
+  const trierNatif = PT.sort;
+  const generiques = {};
+  for (const n of ['push', 'pop', 'shift', 'unshift', 'splice', 'slice', 'concat', 'indexOf', 'lastIndexOf', 'includes', 'fill', 'sort', 'join', 'reverse', 'map', 'filter', 'forEach', 'reduce', 'some', 'every', 'find', 'findIndex']) generiques[n] = M[n];
+  N.racine('generiques', generiques);
+  mettre(PT, { at: M.at, copyWithin: M.copyWithin, findLast: M.findLast, findLastIndex: M.findLastIndex, flat: M.flat, flatMap: M.flatMap, reduceRight: M.reduceRight, toLocaleString: M.toLocaleString, toReversed: M.toReversed, toSorted: M.toSorted, toSpliced: M.toSpliced, toString: M.toString, with: M.with });
+  Object.defineProperty(Array, Symbol.species, { get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, configurable: true });
+  const inutilisables = Object.create(null);
+  for (const n of ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values']) inutilisables[n] = true;
+  Object.defineProperty(PT, Symbol.unscopables, { value: inutilisables, configurable: true });
+
+  // `Array.from`, `Array.of`, `Array.fromAsync`.
+  const nouveau = (C, args) => estConstructeur(C) ? construireAvec(C, args) : appliquer(Array, undefined, args);
+  const methode = (o, c) => { const f = o[c]; if (f === undefined || f === null) return undefined; if (typeof f !== 'function') throw new TypeError('value is not iterable'); return f; };
+  const comme = (it, f) => ({ [I]: () => appliquer(f, it, []) });
+  mettre(Array, {
+    from(items) {
+      const C = this, mapfn = (arguments.length > 1 ? arguments[1] : undefined), t = (arguments.length > 2 ? arguments[2] : undefined);
+      if (mapfn !== undefined) fonction(mapfn);
+      if (items === null || items === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const iter = methode(items, I);
+      if (iter !== undefined) {
+        const A = estConstructeur(C) ? construireAvec(C, []) : [];
+        let k = 0;
+        for (const v of comme(items, iter)) { definir(A, k, mapfn === undefined ? v : appliquer(mapfn, t, [v, k])); k++; }
+        A.length = k;
+        return A;
+      }
+      const o = objetDe(items), n = taille53(o), A = estConstructeur(C) ? construireAvec(C, [n]) : tableauDe(n);
+      for (let k = 0; k < n; k++) { const v = o[k]; definir(A, k, mapfn === undefined ? v : appliquer(mapfn, t, [v, k])); }
+      A.length = n;
+      return A;
+    },
+    of() { const n = arguments.length, A = nouveau(this, [n]); for (let k = 0; k < n; k++) definir(A, k, arguments[k]); A.length = n; return A; },    async fromAsync(items) {
+      const C = this, mapfn = (arguments.length > 1 ? arguments[1] : undefined), t = (arguments.length > 2 ? arguments[2] : undefined);
+      if (mapfn !== undefined) fonction(mapfn);
+      if (items === null || items === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const asynchrone = methode(items, Symbol.asyncIterator), simple = asynchrone === undefined ? methode(items, I) : undefined;
+      if (asynchrone !== undefined || simple !== undefined) {
+        const R = estConstructeur(C) ? construireAvec(C, []) : [];
+        let k = 0;
+        for await (const v of asynchrone !== undefined ? { [Symbol.asyncIterator]: () => appliquer(asynchrone, items, []) } : comme(items, simple)) { definir(R, k, mapfn === undefined ? v : await appliquer(mapfn, t, [v, k])); k++; }
+        R.length = k;
+        return R;
+      }
+      const o = objetDe(items), n = taille53(o), R = estConstructeur(C) ? construireAvec(C, [n]) : tableauDe(n);
+      for (let k = 0; k < n; k++) { let v = await o[k]; if (mapfn !== undefined) v = await appliquer(mapfn, t, [v, k]); definir(R, k, v); }
+      R.length = n;
+      return R;
+    },
   });
 
   // ---- objets ----
@@ -106,9 +715,15 @@
     defineProperties(o, d) { for (const c of Reflect.ownKeys(d)) if (PO.propertyIsEnumerable.call(d, c)) Object.defineProperty(o, c, d[c]); return o; },
     getOwnPropertyDescriptors(o) { const r = {}; for (const c of Reflect.ownKeys(o)) r[c] = Object.getOwnPropertyDescriptor(o, c); return r; },
     fromEntries(l) { const r = {}; for (const [c, v] of l) r[c] = v; return r; },
-    groupBy(l, f) { const r = Object.create(null); let i = 0; for (const v of l) { const c = f(v, i++); (r[c] ??= []).push(v); } return r; },
+    groupBy(items, callback) { if (items === null || items === undefined) throw new TypeError('Cannot convert undefined or null to object'); if (typeof callback !== 'function') throw new TypeError('callback is not a function'); const r = Object.create(null); let i = 0; for (const v of items) { const c = callback(v, i++); (r[c] ??= []).push(v); } return r; },
   });
-  mettre(Map, { groupBy(l, f) { const r = new Map(); let i = 0; for (const v of l) { const c = f(v, i++), g = r.get(c); if (g) g.push(v); else r.set(c, [v]); } return r; } });
+  mettre(Map, { groupBy(items, callback) {
+    if (items === null || items === undefined) throw new TypeError('Cannot convert undefined or null to object');
+    if (typeof callback !== 'function') throw new TypeError('callback is not a function');
+    const r = new Map(); let i = 0;
+    for (const v of items) { const c = callback(v, i++), g = r.get(c); if (g) g.push(v); else r.set(c, [v]); }
+    return r;
+  } });
   accesseur(PO, '__proto__', function () { return Object.getPrototypeOf(this); }, function (p) { if (p === null || typeof p === 'object' || typeof p === 'function') Object.setPrototypeOf(this, p); });
   mettre(PO, {
     __defineGetter__(c, f) { Object.defineProperty(this, c, { get: f, enumerable: true, configurable: true }); },
@@ -130,7 +745,6 @@
   mettre(String, { raw(t, ...l) { const s = t.raw; let r = ''; for (let i = 0; i < s.length; i++) r += s[i] + (i < s.length - 1 && i < l.length ? l[i] : ''); return r; } });
   mettre(String.prototype, { toWellFormed() { return String(this).replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'); }, isWellFormed() { return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(this); }, anchor(n) { return `<a name="${n}">${this}</a>`; }, link(h) { return `<a href="${h}">${this}</a>`; } });
   for (const [n, d] of [['global', 'g'], ['ignoreCase', 'i'], ['multiline', 'm'], ['dotAll', 's'], ['unicode', 'u'], ['sticky', 'y'], ['hasIndices', 'd'], ['unicodeSets', 'v']]) accesseur(RegExp.prototype, n, function () { return this === RegExp.prototype ? undefined : this.flags.includes(d); });
-  for (const n of ['match', 'matchAll', 'replace', 'search', 'split', 'species', 'isConcatSpreadable', 'unscopables']) if (!Symbol[n]) Object.defineProperty(Symbol, n, { value: N.sym('Symbol.' + n) });
   mettre(RegExp.prototype, { compile() { return this; }, [Symbol.replace](s, r) { return String(s).replace(this, r); }, [Symbol.match](s) { return String(s).match(this); }, [Symbol.matchAll](s) { return String(s).matchAll(this); }, [Symbol.search](s) { return String(s).search(this); }, [Symbol.split](s, n) { return String(s).split(this, n); } });
 
   // ---- dates ----
@@ -148,33 +762,245 @@
     [Symbol.toPrimitive](p) { const l = p === 'number' ? ['valueOf', 'toString'] : ['toString', 'valueOf']; for (const n of l) { const v = this[n](); if (v === null || typeof v !== 'object') return v; } throw new TypeError('Cannot convert object to primitive value'); },
   });
 
+  for (const C of [Map, Set]) Object.defineProperty(C, Symbol.species, { __proto__: null, get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, enumerable: false, configurable: true });
   // ---- tables faibles ----
+  // Une clé est un objet, ou un symbole non enregistré : ceux-là sont rangés à part.
+  const cleDeSymbole = Symbol.keyFor;
+  const retenable = (v) => estObj(v) || typeof v === 'symbol' && cleDeSymbole(v) === undefined;
+  const faibleNeuve = N.faible, lireFaible = N.faibleLire, mettreFaible = N.faibleMettre;
+  const mapLire = Map.prototype.get, mapMettre = Map.prototype.set, mapA = Map.prototype.has, mapOter = Map.prototype.delete;
   const ABS = {};
   const classe = (nom, C) => { marque(C.prototype, nom); return C; };
+  // `new.target.prototype` n'est pas un objet : le repli est le prototype de la classe, pas `Object.prototype`.
+  const repli = (o, C, cible) => { if (cible !== C && Object.getPrototypeOf(o) === Object.prototype && cible.prototype !== Object.prototype) Object.setPrototypeOf(o, C.prototype); };
+  const remplirCollection = (cible, source, ajout, paires) => {
+    if (source === undefined || source === null) return;
+    const f = cible[ajout];
+    if (typeof f !== 'function') throw new TypeError(`${ajout} is not a function`);
+    for (const v of source) {
+      if (!paires) appliquer(f, cible, [v]);
+      else { if (!estObj(v)) throw new TypeError('Iterator value is not an entry object'); appliquer(f, cible, [v[0], v[1]]); }
+    }
+  };
+  let tableWeakMap;
   const WeakMap = classe('WeakMap', class WeakMap {
-    constructor(l) { N.faible(this); if (l != null) for (const [c, v] of l) this.set(c, v); }
-    get(c) { return N.faibleLire(this, c); }
-    has(c) { return N.faibleLire(this, c, ABS) !== ABS; }
-    set(c, v) { N.faibleMettre(this, c, v); return this; }
-    delete(c) { const a = this.has(c); if (a) N.faibleMettre(this, c); return a; }
+    #s = new Map();
+    constructor() { repli(this, WeakMap, new.target); faibleNeuve(this); remplirCollection(this, arguments[0], 'set', true); }
+    static { tableWeakMap = (o) => { if (!estObj(o) || !(#s in o)) throw new TypeError('Method WeakMap.prototype called on incompatible receiver'); return o.#s; }; }
+    get(key) { const s = tableWeakMap(this); return typeof key === 'symbol' ? appliquer(mapLire, s, [key]) : lireFaible(this, key); }
+    has(key) { const s = tableWeakMap(this); return typeof key === 'symbol' ? appliquer(mapA, s, [key]) : lireFaible(this, key, ABS) !== ABS; }
+    set(key, value) { const s = tableWeakMap(this); if (!retenable(key)) throw new TypeError('Invalid value used as weak map key'); if (typeof key === 'symbol') appliquer(mapMettre, s, [key, value]); else mettreFaible(this, key, value); return this; }
+    delete(key) { const s = tableWeakMap(this); if (typeof key === 'symbol') return appliquer(mapOter, s, [key]); const a = lireFaible(this, key, ABS) !== ABS; if (a) mettreFaible(this, key); return a; }
+    getOrInsert(key, value) { tableWeakMap(this); if (!retenable(key)) throw new TypeError('Invalid value used as weak map key'); if (this.#a(key)) return this.#l(key); this.#m(key, value); return value; }
+    getOrInsertComputed(key, callback) {
+      tableWeakMap(this);
+      if (!retenable(key)) throw new TypeError('Invalid value used as weak map key');
+      if (typeof callback !== 'function') throw new TypeError('callback is not a function');
+      if (this.#a(key)) return this.#l(key);
+      const v = callback(key);
+      this.#m(key, v);
+      return v;
+    }
+    #a(k) { return typeof k === 'symbol' ? appliquer(mapA, this.#s, [k]) : lireFaible(this, k, ABS) !== ABS; }
+    #l(k) { return typeof k === 'symbol' ? appliquer(mapLire, this.#s, [k]) : lireFaible(this, k); }
+    #m(k, v) { if (typeof k === 'symbol') appliquer(mapMettre, this.#s, [k, v]); else mettreFaible(this, k, v); }
   });
+  let tableWeakSet;
   const WeakSet = classe('WeakSet', class WeakSet {
-    constructor(l) { N.faible(this); if (l != null) for (const c of l) this.add(c); }
-    has(c) { return N.faibleLire(this, c, ABS) !== ABS; }
-    add(c) { N.faibleMettre(this, c, true); return this; }
-    delete(c) { const a = this.has(c); if (a) N.faibleMettre(this, c); return a; }
+    #s = new Map();
+    constructor() { repli(this, WeakSet, new.target); faibleNeuve(this); remplirCollection(this, arguments[0], 'add', false); }
+    static { tableWeakSet = (o) => { if (!estObj(o) || !(#s in o)) throw new TypeError('Method WeakSet.prototype called on incompatible receiver'); return o.#s; }; }
+    has(value) { const s = tableWeakSet(this); return typeof value === 'symbol' ? appliquer(mapA, s, [value]) : lireFaible(this, value, ABS) !== ABS; }
+    add(value) { const s = tableWeakSet(this); if (!retenable(value)) throw new TypeError('Invalid value used in weak set'); if (typeof value === 'symbol') appliquer(mapMettre, s, [value, true]); else mettreFaible(this, value, true); return this; }
+    delete(value) { const s = tableWeakSet(this); if (typeof value === 'symbol') return appliquer(mapOter, s, [value]); const a = lireFaible(this, value, ABS) !== ABS; if (a) mettreFaible(this, value); return a; }
   });
-  const WeakRef = classe('WeakRef', class WeakRef { #o; constructor(o) { this.#o = objet(o); } deref() { return this.#o; } });
-  const FinalizationRegistry = classe('FinalizationRegistry', class FinalizationRegistry { register() {} unregister() { return false; } });
+  const WeakRef = classe('WeakRef', class WeakRef {
+    #o;
+    constructor(target) { repli(this, WeakRef, new.target); if (!retenable(target)) throw new TypeError('WeakRef: invalid target'); this.#o = target; }
+    deref() { return this.#o; }
+  });
+  const FinalizationRegistry = classe('FinalizationRegistry', class FinalizationRegistry {
+    #jetons = [];
+    constructor(cleanupCallback) { repli(this, FinalizationRegistry, new.target); if (typeof cleanupCallback !== 'function') throw new TypeError('cleanup must be callable'); }
+    register(target, heldValue) {
+      const jeton = (arguments.length > 2 ? arguments[2] : undefined);
+      this.#jetons;
+      if (!retenable(target)) throw new TypeError('register: invalid target');
+      if (Object.is(target, heldValue)) throw new TypeError('register: target and holdings must not be same');
+      if (jeton !== undefined) { if (!retenable(jeton)) throw new TypeError('register: invalid unregister token'); appliquer(ajouter, this.#jetons, [jeton]); }
+    }
+    unregister(unregisterToken) {
+      const l = this.#jetons;
+      if (!retenable(unregisterToken)) throw new TypeError('unregister: invalid token');
+      let oui = false;
+      for (let i = l.length - 1; i >= 0; i--) if (l[i] === unregisterToken) { appliquer(retirerListe, l, [i, 1]); oui = true; }
+      return oui;
+    }
+  });
+  mettre(Map.prototype, {
+    getOrInsert(key, value) { if (appliquer(mapA, this, [key])) return appliquer(mapLire, this, [key]); appliquer(mapMettre, this, [key, value]); return value; },
+    getOrInsertComputed(key, callback) {
+      const present = appliquer(mapA, this, [key]);
+      if (typeof callback !== 'function') throw new TypeError('callback is not a function');
+      if (present) return appliquer(mapLire, this, [key]);
+      if (key === 0) key = 0;
+      const v = callback(key);
+      appliquer(mapMettre, this, [key, v]);
+      return v;
+    },
+  });
+
+  // ---- ensembles ----
+  for (const C of [Map, Set]) N.nommer(Object.getOwnPropertyDescriptor(C.prototype, 'size').get, 'get size');
+  const tailleEnsemble = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+  const Ensemble = Set, ajouterE = Set.prototype.add, aE = Set.prototype.has, oterE = Set.prototype.delete, valeursE = Set.prototype.values, suiteE = pSet.next;
+  const taillDe = (o) => appliquer(tailleEnsemble, o, []);
+  const fiche = (other) => {
+    if (!estObj(other)) throw new TypeError('argument is not an object');
+    const brute = +other.size;
+    if (brute !== brute) throw new TypeError('size is NaN');
+    const taille = Math.trunc(brute) + 0;
+    if (taille < 0) throw new RangeError('size is negative');
+    const has = other.has;
+    if (typeof has !== 'function') throw new TypeError('has is not a function');
+    const keys = other.keys;
+    if (typeof keys !== 'function') throw new TypeError('keys is not a function');
+    return { o: other, taille, has, keys };
+  };
+  const contient = (f, v) => !!appliquer(f.has, f.o, [v]);
+  // Parcourt les clés de l'autre ; `chaque` rend vrai pour arrêter (l'itérateur est alors fermé).
+  const cles = (f, chaque) => {
+    const it = appliquer(f.keys, f.o, []);
+    if (!estObj(it)) throw new TypeError('keys() did not return an object');
+    const suite = it.next;
+    if (typeof suite !== 'function') throw new TypeError('next is not a function');
+    for (;;) {
+      const r = appliquer(suite, it, []);
+      if (!estObj(r)) throw new TypeError('Iterator result is not an object');
+      if (r.done) return true;
+      if (chaque(r.value)) { fermer(it); return false; }
+    }
+  };
+  // Parcourt soi-même, ajouts en cours de route compris.
+  const miens = (o, chaque) => { const it = appliquer(valeursE, o, []); for (;;) { const r = appliquer(suiteE, it, []); if (r.done) return true; if (chaque(r.value)) return false; } };
+  const copieE = (o) => { const r = new Ensemble(); miens(o, (v) => { appliquer(ajouterE, r, [v]); }); return r; };
   mettre(Set.prototype, {
-    union(b) { const r = new Set(this); for (const v of b.keys()) r.add(v); return r; },
-    intersection(b) { const r = new Set(); for (const v of this) if (b.has(v)) r.add(v); return r; },
-    difference(b) { const r = new Set(); for (const v of this) if (!b.has(v)) r.add(v); return r; },
-    symmetricDifference(b) { const r = new Set(this); for (const v of b.keys()) if (this.has(v)) r.delete(v); else r.add(v); return r; },
-    isSubsetOf(b) { for (const v of this) if (!b.has(v)) return false; return true; },
-    isSupersetOf(b) { for (const v of b.keys()) if (!this.has(v)) return false; return true; },
-    isDisjointFrom(b) { for (const v of this) if (b.has(v)) return false; return true; },
+    union(other) { taillDe(this); const f = fiche(other); const it = appliquer(f.keys, f.o, []); if (!estObj(it)) throw new TypeError('keys() did not return an object'); const suite = it.next; const r = copieE(this); for (;;) { const x = appliquer(suite, it, []); if (!estObj(x)) throw new TypeError('not an object'); if (x.done) return r; appliquer(ajouterE, r, [x.value]); } },
+    intersection(other) {
+      const n = taillDe(this), f = fiche(other), r = new Ensemble();
+      if (n <= f.taille) miens(this, (v) => { if (contient(f, v) && appliquer(aE, this, [v])) appliquer(ajouterE, r, [v]); });
+      else cles(f, (v) => { if (appliquer(aE, this, [v])) appliquer(ajouterE, r, [v]); });
+      return r;
+    },
+    difference(other) {
+      const n = taillDe(this), f = fiche(other);
+      const it = n <= f.taille ? null : appliquer(f.keys, f.o, []);
+      if (it !== null && !estObj(it)) throw new TypeError('keys() did not return an object');
+      const suite = it === null ? null : it.next;
+      const r = copieE(this);
+      if (it === null) miens(r, (v) => { if (contient(f, v)) appliquer(oterE, r, [v]); });
+      else for (;;) { const x = appliquer(suite, it, []); if (!estObj(x)) throw new TypeError('not an object'); if (x.done) break; appliquer(oterE, r, [x.value]); }
+      return r;
+    },
+    symmetricDifference(other) {
+      taillDe(this);
+      const f = fiche(other), it = appliquer(f.keys, f.o, []);
+      if (!estObj(it)) throw new TypeError('keys() did not return an object');
+      const suite = it.next, r = copieE(this);
+      for (;;) {
+        const x = appliquer(suite, it, []);
+        if (!estObj(x)) throw new TypeError('not an object');
+        if (x.done) return r;
+        const v = x.value;
+        if (appliquer(aE, this, [v])) appliquer(oterE, r, [v]); else appliquer(ajouterE, r, [v]);
+      }
+    },
+    isSubsetOf(other) { const n = taillDe(this), f = fiche(other); if (n > f.taille) return false; return miens(this, (v) => !contient(f, v)); },
+    isSupersetOf(other) { const n = taillDe(this), f = fiche(other); if (n < f.taille) return false; return cles(f, (v) => !appliquer(aE, this, [v])); },
+    isDisjointFrom(other) {
+      const n = taillDe(this), f = fiche(other);
+      return n <= f.taille ? miens(this, (v) => contient(f, v)) : cles(f, (v) => appliquer(aE, this, [v]));
+    },
   });
+
+  // ---- ressources jetables ----
+  const SuppressedError = function SuppressedError(error, suppressed, message) {
+    if (new.target === undefined) return new SuppressedError(error, suppressed, message);
+    const o = construireErreur(Error, message === undefined ? [] : [`${message}`], new.target);
+    creerPropriete(o, 'error', { __proto__: null, value: error, writable: true, enumerable: false, configurable: true });
+    creerPropriete(o, 'suppressed', { __proto__: null, value: suppressed, writable: true, enumerable: false, configurable: true });
+    return o;
+  };
+  const construireErreur = Reflect.construct;
+  Object.setPrototypeOf(SuppressedError, Error);
+  SuppressedError.prototype = Object.create(Error.prototype, { constructor: { value: SuppressedError, writable: true, configurable: true }, name: { value: 'SuppressedError', writable: true, configurable: true }, message: { value: '', writable: true, configurable: true } });
+  Object.defineProperty(SuppressedError, 'prototype', { writable: false });
+  const methodeJetable = (v, asynchrone) => {
+    if (v === null || v === undefined) return undefined;
+    if (!estObj(v)) throw new TypeError('resource is not an object');
+    let m = asynchrone ? v[Symbol.asyncDispose] : undefined, attendu = false;
+    if (m === undefined || m === null) { m = v[Symbol.dispose]; attendu = asynchrone; }
+    if (typeof m !== 'function') throw new TypeError('resource is not disposable');
+    // Une libération synchrone employée en asynchrone : son résultat n'est pas attendu.
+    if (attendu) { const f = m; return function () { appliquer(f, this, []); }; }
+    return m;
+  };
+  const supprimer = (erreur, avant) => avant === ABS ? erreur : new SuppressedError(erreur, avant);
+  const pile = (nom, asynchrone) => {
+    const C = class {
+      #l = []; #finie = false; #genre = nom;
+      constructor() { repli(this, C, new.target); }
+      static etat(o) { if (!estObj(o) || !(#l in o) || o.#genre !== nom) throw new TypeError(`not a ${nom}`); return o; }
+      static ouverte(o) { etat(o); if (o.#finie) throw new ReferenceError(`${nom} is already disposed`); return o; }
+      static finie(o) { return etat(o).#finie; }
+      static empiler(o, v, m) { appliquer(ajouter, o.#l, [[v, m]]); }
+      static vider(o) { etat(o).#finie = true; const l = o.#l; o.#l = []; return l; }
+    };
+    const { etat, ouverte, finie, empiler, vider } = C;
+    delete C.etat; delete C.ouverte; delete C.finie; delete C.empiler; delete C.vider;
+    Object.defineProperty(C, 'name', { value: nom });
+    mettre(C.prototype, {
+      use(value) {
+        ouverte(this);
+        if (value !== null && value !== undefined) empiler(this, value, methodeJetable(value, asynchrone));
+        else if (asynchrone) empiler(this, undefined, undefined);
+        return value;
+      },
+      adopt(value, onDispose) { ouverte(this); if (typeof onDispose !== 'function') throw new TypeError('onDispose is not a function'); empiler(this, undefined, () => appliquer(onDispose, undefined, [value])); return value; },
+      defer(onDispose) { ouverte(this); if (typeof onDispose !== 'function') throw new TypeError('onDispose is not a function'); empiler(this, undefined, onDispose); },
+      move() { ouverte(this); const n = new C(); for (const [v, m] of vider(this)) empiler(n, v, m); return n; },
+    });
+    accesseur(C.prototype, 'disposed', Object.getOwnPropertyDescriptor({ get disposed() { return finie(this); } }, 'disposed').get);
+    marque(C.prototype, nom);
+    return [C, vider, finie];
+  };
+  const [DisposableStack, viderD, finieD] = pile('DisposableStack', false);
+  mettre(DisposableStack.prototype, {
+    dispose() {
+      if (finieD(this)) return;
+      const l = viderD(this);
+      let erreur = ABS;
+      for (let i = l.length - 1; i >= 0; i--) { const [v, m] = l[i]; try { if (m !== undefined) appliquer(m, v, []); } catch (e) { erreur = supprimer(e, erreur); } }
+      if (erreur !== ABS) throw erreur;
+    },
+  });
+  Object.defineProperty(DisposableStack.prototype, Symbol.dispose, { value: DisposableStack.prototype.dispose, writable: true, configurable: true });
+  const [AsyncDisposableStack, viderA, finieA] = pile('AsyncDisposableStack', true);
+  mettre(AsyncDisposableStack.prototype, {
+    async disposeAsync() {
+      if (finieA(this)) return;
+      const l = viderA(this);
+      let erreur = ABS, aAttendu = false, aVide = false;
+      for (let i = l.length - 1; i >= 0; i--) {
+        const [v, m] = l[i];
+        if (m === undefined) { aVide = true; continue; }
+        try { const r = appliquer(m, v, []); aAttendu = true; await r; } catch (e) { erreur = supprimer(e, erreur); }
+      }
+      if (aVide && !aAttendu) await undefined;
+      if (erreur !== ABS) throw erreur;
+    },
+  });
+  Object.defineProperty(AsyncDisposableStack.prototype, Symbol.asyncDispose, { value: AsyncDisposableStack.prototype.disposeAsync, writable: true, configurable: true });
 
   // ---- promesses ----
   const puis = N.racine('promesse').then;
@@ -220,6 +1046,7 @@
   // ---- générateurs asynchrones : un générateur ordinaire dont `await` cède { attendre } ----
   const PA = {}, ATT = '\u0001attendre', gen = PG.next, leve = PG.throw, rend = PG.return;
   mettre(PA, { [A]() { return this; } });
+  mettre(PA, { async [Symbol.asyncDispose]() { const r = this.return; if (r !== undefined && r !== null) await Reflect.apply(r, this, [undefined]); } });
   const FA = Object.create(PA);
   marque(FA, 'AsyncGenerator');
   const etats = new WeakMap();
@@ -259,8 +1086,8 @@
 
   // ---- tampons, tableaux typés, DataView ----
   // Les octets et l'accès aux éléments sont natifs ; ici, les vérifications et l'ordre qu'impose la norme.
-  const { tamponInit, tamponInfo, tamponTailler, tamponDetacher, tamponCeder, tamponCopier, vue, vueInfo, lireOct, ecrireOct, estConstructeur } = N;
-  const creer = Object.create, definirProp = Object.defineProperty, construire = Reflect.construct, appliquer = Reflect.apply;
+  const { tamponInit, tamponInfo, tamponTailler, tamponDetacher, tamponCeder, tamponCopier, vue, vueInfo, lireOct, ecrireOct } = N;
+  const creer = Object.create, definirProp = Object.defineProperty, construire = Reflect.construct;
   const tronquer = Math.trunc, plusPetit = Math.min, plusGrand = Math.max, arrondirBas = Math.floor;
   const enBig = BigInt.asIntN, texte = String, estObjet = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
   const trierListe = PT.sort, joindre = PT.join, inverser = PT.reverse;
@@ -297,7 +1124,7 @@
     return tamponInit(creer(protoDe(nt, defaut)), n, max, drapeaux);
   };
   class ArrayBuffer extends Base {
-    constructor(length) { return poserTampon(new.target, PAB, length, arguments[1], 0); }
+    constructor(length) { return poserTampon(new.target, PAB, length, (arguments.length > 1 ? arguments[1] : undefined), 0); }
   }
   detacherDeBase(ArrayBuffer);
   const PAB = ArrayBuffer.prototype;
@@ -363,7 +1190,7 @@
   });
   marque(PAB, 'ArrayBuffer');
   class SharedArrayBuffer extends Base {
-    constructor(length) { return poserTampon(new.target, PSAB, length, arguments[1], PARTAGE); }
+    constructor(length) { return poserTampon(new.target, PSAB, length, (arguments.length > 1 ? arguments[1] : undefined), PARTAGE); }
   }
   detacherDeBase(SharedArrayBuffer);
   const PSAB = SharedArrayBuffer.prototype;
@@ -502,7 +1329,7 @@
   mettre(PTA, {
     at(index) { const n = valide(this); let k = entierOuInfini(index); if (k < 0) k += n; return k < 0 || k >= n ? undefined : this[k]; },
     copyWithin(target, start) {
-      const n = modifiable(this), g = vueInfo(this, 0), e = arguments[2];
+      const n = modifiable(this), g = vueInfo(this, 0), e = (arguments.length > 2 ? arguments[2] : undefined);
       let vers = relatif(target, n), de = relatif(start, n);
       let compte = plusPetit((e === undefined ? n : relatif(e, n)) - de, n - vers);
       if (compte > 0) {
@@ -513,9 +1340,9 @@
       return this;
     },
     entries() { valide(this); return iterateur(pTab, 2, this); },
-    every(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) if (!appliquer(callbackfn, t, [this[i], i, this])) return false; return true; },
+    every(callbackfn) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let i = 0; i < n; i++) if (!appliquer(callbackfn, t, [this[i], i, this])) return false; return true; },
     fill(value) {
-      const n = modifiable(this), g = vueInfo(this, 0), s = arguments[1], e = arguments[2];
+      const n = modifiable(this), g = vueInfo(this, 0), s = (arguments.length > 1 ? arguments[1] : undefined), e = (arguments.length > 2 ? arguments[2] : undefined);
       const v = contenu(value, g);
       let k = relatif(s, n);
       let fin = e === undefined ? n : relatif(e, n);
@@ -524,7 +1351,7 @@
       return this;
     },
     filter(callbackfn) {
-      const n = valide(this), t = arguments[1], garde = [];
+      const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined), garde = [];
       fonction(callbackfn);
       let c = 0;
       for (let i = 0; i < n; i++) { const v = this[i]; if (appliquer(callbackfn, t, [v, i, this])) definirProp(garde, c++, { value: v, writable: true, enumerable: true, configurable: true }); }
@@ -532,15 +1359,15 @@
       for (let i = 0; i < c; i++) r[i] = garde[i];
       return r;
     },
-    find(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = 0; i < n; i++) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
-    findIndex(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = 0; i < n; i++) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
-    findLast(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = n - 1; i >= 0; i--) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
-    findLastIndex(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = n - 1; i >= 0; i--) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
-    forEach(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) appliquer(callbackfn, t, [this[i], i, this]); },
+    find(predicate) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let i = 0; i < n; i++) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
+    findIndex(predicate) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let i = 0; i < n; i++) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
+    findLast(predicate) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let i = n - 1; i >= 0; i--) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
+    findLastIndex(predicate) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(predicate); for (let i = n - 1; i >= 0; i--) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
+    forEach(callbackfn) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let i = 0; i < n; i++) appliquer(callbackfn, t, [this[i], i, this]); },
     includes(searchElement) {
       const n = valide(this);
       if (n === 0) return false;
-      let k = entierOuInfini(arguments[1]);
+      let k = entierOuInfini((arguments.length > 1 ? arguments[1] : undefined));
       if (k === Infinity) return false;
       if (k < 0) k = plusGrand(n + k, 0);
       for (; k < n; k++) { const x = this[k]; if (x === searchElement || x !== x && searchElement !== searchElement) return true; }
@@ -549,7 +1376,7 @@
     indexOf(searchElement) {
       const n = valide(this);
       if (n === 0) return -1;
-      let k = entierOuInfini(arguments[1]);
+      let k = entierOuInfini((arguments.length > 1 ? arguments[1] : undefined));
       if (k === Infinity) return -1;
       if (k < 0) k = plusGrand(n + k, 0);
       const actuelle = plusGrand(vueInfo(this, 4), 0);
@@ -566,7 +1393,7 @@
     lastIndexOf(searchElement) {
       const n = valide(this);
       if (n === 0) return -1;
-      let k = arguments.length > 1 ? entierOuInfini(arguments[1]) : n - 1;
+      let k = arguments.length > 1 ? entierOuInfini((arguments.length > 1 ? arguments[1] : undefined)) : n - 1;
       if (k === -Infinity) return -1;
       k = k >= 0 ? plusPetit(k, n - 1) : n + k;
       const actuelle = plusGrand(vueInfo(this, 4), 0);
@@ -574,7 +1401,7 @@
       return -1;
     },
     map(callbackfn) {
-      const n = valide(this), t = arguments[1];
+      const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined);
       fonction(callbackfn);
       const r = selonEspece(this, [n]);
       for (let i = 0; i < n; i++) r[i] = appliquer(callbackfn, t, [this[i], i, this]);
@@ -607,7 +1434,7 @@
       const g = vueInfo(this, 0);
       if (g === undefined || g === 12) throw new TypeError('this is not a typed array');
       if (tamponInfo(vueInfo(this, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
-      const debut = entierOuInfini(arguments[1]);
+      const debut = entierOuInfini((arguments.length > 1 ? arguments[1] : undefined));
       if (debut < 0) throw new RangeError('offset is out of bounds');
       const gs = vueInfo(source, 0);
       if (gs !== undefined && gs !== 12) {
@@ -647,7 +1474,7 @@
       }
       return r;
     },
-    some(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) if (appliquer(callbackfn, t, [this[i], i, this])) return true; return false; },
+    some(callbackfn) { const n = valide(this), t = (arguments.length > 1 ? arguments[1] : undefined); fonction(callbackfn); for (let i = 0; i < n; i++) if (appliquer(callbackfn, t, [this[i], i, this])) return true; return false; },
     sort(comparefn) {
       comparateur(comparefn);
       const n = modifiable(this), l = trier(this, n, comparefn);
@@ -698,7 +1525,7 @@
   espece(TypedArray);
   mettre(TypedArray, {
     from(source) {
-      const C = this, mapfn = arguments[1], t = arguments[2];
+      const C = this, mapfn = (arguments.length > 1 ? arguments[1] : undefined), t = (arguments.length > 2 ? arguments[2] : undefined);
       if (!estConstructeur(C)) throw new TypeError('this is not a constructor');
       if (mapfn !== undefined) fonction(mapfn);
       const iter = source[I];
@@ -795,7 +1622,7 @@
   const enTampon = ([, l, erreur]) => { if (erreur) throw new SyntaxError(erreur); const t = allouer(protos[1], 1, l.length); for (let i = 0; i < l.length; i++) t[i] = l[i]; return t; };
   const U8 = types.Uint8Array;
   mettre(U8, {
-    fromBase64(string) { chaine(string); const [al, mode] = reglages(arguments[1]); return enTampon(de64(string, al, mode, Infinity)); },
+    fromBase64(string) { chaine(string); const [al, mode] = reglages((arguments.length > 1 ? arguments[1] : undefined)); return enTampon(de64(string, al, mode, Infinity)); },
     fromHex(string) { chaine(string); return enTampon(deHexa(string, Infinity)); },
   });
   mettre(U8.prototype, {
@@ -815,7 +1642,7 @@
       u8(this);
       if (tamponInfo(vueInfo(this, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
       chaine(string);
-      const [al, mode] = reglages(arguments[1]);
+      const [al, mode] = reglages((arguments.length > 1 ? arguments[1] : undefined));
       const n = u8Valide(this);
       return remplir(this, de64(string, al, mode, n));
     },
@@ -834,11 +1661,11 @@
   class DataView extends Base {
     constructor(buffer) {
       if (tamponInfo(buffer, 0) === undefined) throw new TypeError('First argument to DataView constructor must be an ArrayBuffer');
-      const debut = indexe(arguments[1]);
+      const debut = indexe((arguments.length > 1 ? arguments[1] : undefined));
       attache(buffer);
       let total = taille(buffer);
       if (debut > total) throw new RangeError('Start offset is outside the bounds of the buffer');
-      const l = arguments[2];
+      const l = (arguments.length > 2 ? arguments[2] : undefined);
       let n;
       if (l === undefined) n = tamponInfo(buffer, 1) >= 0 ? undefined : total - debut;
       else { n = indexe(l); if (debut + n > total) throw new RangeError('Invalid DataView length'); }
@@ -874,8 +1701,8 @@
     if (g === 2) return;
     const c = appliquer(String.prototype.slice, nom, [0, -5]), un = OCTETS[g] === 1;
     const l = {
-      ['get' + c](byteOffset) { return lire(this, byteOffset, un || arguments[1], g); },
-      ['set' + c](byteOffset, value) { ecrire(this, byteOffset, value, un || arguments[2], g); },
+      ['get' + c](byteOffset) { return lire(this, byteOffset, un || (arguments.length > 1 ? arguments[1] : undefined), g); },
+      ['set' + c](byteOffset, value) { ecrire(this, byteOffset, value, un || (arguments.length > 2 ? arguments[2] : undefined), g); },
     };
     mettre(PDV, l);
   });
@@ -968,7 +1795,7 @@
   });
   marque(Atomics, 'Atomics');
 
-  mettre(global, { Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, SharedArrayBuffer, DataView, Atomics, ...types });
+  mettre(global, { SuppressedError, DisposableStack, AsyncDisposableStack, Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, SharedArrayBuffer, DataView, Atomics, ...types });
 
   // ---- `length` des fonctions de base, là où celle qui découle de leur écriture n'est pas la bonne ----
   for (const [n, liste] of [

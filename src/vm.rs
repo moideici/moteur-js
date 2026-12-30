@@ -215,6 +215,9 @@ pub struct Vm {
     pub horloge: bool,
     /// Faux pour un fil qui ne doit pas s'endormir (`Atomics.wait` du fil d'une page).
     pub peut_attendre: bool,
+    /// Un prototype porte un indice : les trous d'un tableau ne sont plus forcément vides, et les
+    /// méthodes natives, qui les sautent, laissent la place aux génériques.
+    pub indices_herites: bool,
     /// Où garder le code compilé des gros scripts.
     pub depot: Option<depot::Depot>,
     /// Instructions exécutées, par sorte (option `compter`).
@@ -276,7 +279,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -717,6 +720,7 @@ impl Vm {
         }
         if self.t.l(o, 0) & PROTO != 0 {
             self.epoque_proto += 1;
+            self.indices_herites |= self.indice(cle).is_some();
         }
         let n = self.nombre(f);
         if self.t.l(f, 0) & DICO != 0 {
@@ -1551,7 +1555,7 @@ impl Vm {
                     }
                     return Ok(INDEF);
                 }
-                if let Some(i) = self.indice(cle).filter(|_| h & PERCE == 0 || self.case(self.t.l(o, 1), cle).is_none()) {
+                if let Some(i) = self.indice(cle).filter(|&i| (h & PERCE == 0 || self.case(self.t.l(o, 1), cle).is_none()) && (h & INEXT == 0 || (i < self.t.l(o, 4) && self.el(o, i) != TROU))) {
                     self.mettre_el_loin(o, i, v)?;
                     return Ok(INDEF);
                 }
@@ -2204,19 +2208,9 @@ impl Vm {
         if nt != 0 && n.genre == Genre::Js && !n.construit() {
             return Err(self.erreur(&format!("TypeError: {} is not a constructor", n.nom)));
         }
-        if n.sur == natif::PT && !self.simple(self.pl(bas + 1)) {
+        if n.sur == natif::PT && !self.ordinaire(n.nom, bas, argc) {
             // Méthode de tableau sur autre chose : version écrite en JavaScript.
             let f = self.generique(n.nom)?;
-            let c = self.pl(bas + 1);
-            if self.t.est_texte(c) {
-                let l = self.tableau(0);
-                (0..self.t.l(c, 1)).for_each(|i| { let v = self.caractere(c, i); self.pousser(l, v) });
-                self.pw(bas + 1, l);
-            } else if !matches!(c, INDEF | NUL) && !self.t.est_objet(c) {
-                // `ToObject` : `length` et indices se lisent alors aussi sur le prototype.
-                let o = objets::emballer(self, c);
-                self.pw(bas + 1, o);
-            }
             self.pw(bas, f);
             return self.entrer_(bas, argc, dst);
         }
@@ -2224,6 +2218,20 @@ impl Vm {
             Genre::Js => {
                 // `super(x)` vers Object : toujours un objet neuf, `x` est ignoré.
                 let argc = if nt != 0 && nt != self.pl(bas) && n.nom == "Object" { 0 } else { argc };
+                // `Map` et `Set` étendus : le prototype est posé avant le remplissage, qui doit voir les
+                // méthodes `set` et `add` de la sous-classe.
+                if nt != 0 && nt != self.pl(bas) && matches!(n.nom, "Map" | "Set") {
+                    let ensemble = n.nom == "Set";
+                    let x = if argc > 0 { self.pl(bas + 2) } else { INDEF };
+                    let v = (n.f)(self, bas + 1, 0, true)?;
+                    let p = self.lire(nt, self.rac[rac::A_PROTOTYPE])?;
+                    if self.t.est_objet(p) {
+                        self.changer_proto(v, p);
+                    }
+                    self.pw(bas, x);
+                    natif::remplir_collection(self, bas + 1, v, x, ensemble)?;
+                    return Ok(Some(v));
+                }
                 let v = (n.f)(self, bas + 1, argc, nt != 0)?;
                 if nt != 0 && nt != self.pl(bas) && self.t.est_objet(v) {
                     // Classe qui étend un objet de base.
@@ -2349,6 +2357,35 @@ impl Vm {
         self.entrer(bas, argc, dst, 0)
     }
     /// Méthode de tableau écrite en JavaScript, pour un `this` qui n'est pas un tableau.
+    /// La méthode native convient : un tableau ordinaire, et pour celles qui créent un tableau, aucune
+    /// espèce (`constructor[Symbol.species]`) à consulter.
+    fn ordinaire(&mut self, nom: &str, bas: u32, argc: u32) -> bool {
+        let c = self.pl(bas + 1);
+        // Un indice hérité transparaît par les trous : ces tableaux-là passent à la version générique.
+        if !self.t.est(c, k::TAB) || self.t.l(c, 0) & ARGS != 0 && nom != "slice" || !self.simple(c) || self.indices_herites && (0..self.t.l(c, 4)).any(|i| self.el(c, i) == TROU) {
+            return false;
+        }
+        // Un point de départ à convertir peut appeler du JavaScript : c'est l'affaire de la version générique.
+        if matches!(nom, "indexOf" | "lastIndexOf" | "includes") && argc > 1 && !est_ent(self.pl(bas + 3)) {
+            return false;
+        }
+        // Gelé ou non extensible : la version générique lève les erreurs qu'il faut.
+        if self.t.l(c, 0) & (FIGE | INEXT) != 0 && matches!(nom, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill") {
+            return false;
+        }
+        if !matches!(nom, "concat" | "filter" | "map" | "slice" | "splice") {
+            return true;
+        }
+        let cle = self.rac[rac::A_CONSTRUCTOR];
+        if self.t.l(self.t.l(c, 1), 1) != self.rac[rac::P_TAB] || self.case(self.t.l(c, 1), cle).is_some() {
+            return false;
+        }
+        // `concat` étale aussi les objets qui le demandent (`Symbol.isConcatSpreadable`).
+        nom != "concat" || (0..argc).all(|i| {
+            let v = self.pl(bas + 2 + i);
+            !self.t.est_objet(v) || (self.simple(v) && self.t.l(v, 0) & ARGS == 0)
+        })
+    }
     pub fn generique(&mut self, nom: &str) -> Res {
         let g = self.rac[rac::GENERIQUES];
         self.lire_nom(g, nom)

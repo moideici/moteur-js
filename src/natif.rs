@@ -23,6 +23,7 @@ pub enum Genre {
     FindIndex,
     De,
     MapForEach,
+    SetForEach,
     ReflectAppel,
     /// `Reflect.construct`
     Construire,
@@ -206,9 +207,9 @@ pub fn commencer(m: &mut Vm, g: Genre, b: u32, n: u32) -> Result<Genre, ()> {
         m.pw(b + 3, if f == INDEF { t } else { 0 });
     }
     let t = m.pl(b);
-    if g == Genre::MapForEach {
-        if !m.t.est(t, k::MAP) {
-            return Err(m.erreur("TypeError: Map.prototype.forEach"));
+    if matches!(g, Genre::MapForEach | Genre::SetForEach) {
+        if !est_collection(m, t, g == Genre::SetForEach) {
+            return Err(m.erreur("TypeError: Method forEach called on incompatible receiver"));
         }
         let f = m.pl(b + 1);
         if !m.appelable(f) {
@@ -304,7 +305,7 @@ pub fn suite(m: &mut Vm, g: Genre, b: u32, rendu: Option<V>) -> Result<Option<V>
         }
         i += 1;
     }
-    if g == Genre::MapForEach {
+    if matches!(g, Genre::MapForEach | Genre::SetForEach) {
         return Ok(match map_avance(m, r) {
             Some((c, v)) => {
                 preparer(m, b, 0, &[v, c, t]);
@@ -467,12 +468,19 @@ fn inserer(m: &mut Vm, t: R, c: V, v: V, h: u32, adr: bool) {
         m.t.e(t, 6, m.t.epoque << 1 | 1);
     }
 }
-fn cette_map(m: &mut Vm, b: u32) -> Result<R, ()> {
+/// `Map` et `Set` partagent leur cellule ; le bit `ENSEMBLE` les distingue.
+pub fn est_collection(m: &Vm, t: V, ensemble: bool) -> bool {
+    m.t.est(t, k::MAP) && (m.t.l(t, 0) & ENSEMBLE != 0) == ensemble
+}
+fn cette(m: &mut Vm, b: u32, ensemble: bool) -> Result<R, ()> {
     let t = m.pl(b);
-    if m.t.est(t, k::MAP) { Ok(t) } else { Err(m.erreur("TypeError: Method Map.prototype called on incompatible receiver")) }
+    if est_collection(m, t, ensemble) { Ok(t) } else { Err(m.erreur(if ensemble { "TypeError: Method Set.prototype called on incompatible receiver" } else { "TypeError: Method Map.prototype called on incompatible receiver" })) }
 }
 fn map_set(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    let t = cette(m, b, false)?;
+    inscrire(m, b, n, t)
+}
+fn inscrire(m: &mut Vm, b: u32, n: u32, t: R) -> Res {
     let (c, v) = (a(m, b, n, 0), a(m, b, n, 1));
     let (c, h, adr, e) = trouver(m, t, c);
     if let Some(e) = e {
@@ -489,17 +497,29 @@ fn map_set(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     Ok(t)
 }
 fn map_get(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    let t = cette(m, b, false)?;
     let c = a(m, b, n, 0);
     Ok(trouver(m, t, c).3.map_or(INDEF, |e| m.t.l(m.t.l(t, 3), e + 1)))
 }
 fn map_has(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    coll_has(m, b, n, false)
+}
+fn set_has(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    coll_has(m, b, n, true)
+}
+fn coll_has(m: &mut Vm, b: u32, n: u32, ensemble: bool) -> Res {
+    let t = cette(m, b, ensemble)?;
     let c = a(m, b, n, 0);
     Ok(bool_v(trouver(m, t, c).3.is_some()))
 }
 fn map_delete(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    coll_delete(m, b, n, false)
+}
+fn set_delete(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    coll_delete(m, b, n, true)
+}
+fn coll_delete(m: &mut Vm, b: u32, n: u32, ensemble: bool) -> Res {
+    let t = cette(m, b, ensemble)?;
     let c = a(m, b, n, 0);
     let Some(e) = trouver(m, t, c).3 else { return Ok(FAUX) };
     let tb = m.t.l(t, 3);
@@ -509,7 +529,13 @@ fn map_delete(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     Ok(VRAI)
 }
 fn map_vide(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    coll_vide(m, b, false)
+}
+fn set_vide(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
+    coll_vide(m, b, true)
+}
+fn coll_vide(m: &mut Vm, b: u32, ensemble: bool) -> Res {
+    let t = cette(m, b, ensemble)?;
     for i in 0..m.t.l(t, 5) {
         let e = entree(m, t, i);
         let tb = m.t.l(t, 3);
@@ -523,43 +549,88 @@ fn map_vide(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
     Ok(INDEF)
 }
 fn map_taille(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
-    let t = cette_map(m, b)?;
+    coll_taille(m, b, false)
+}
+fn set_taille(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
+    coll_taille(m, b, true)
+}
+fn coll_taille(m: &mut Vm, b: u32, ensemble: bool) -> Res {
+    let t = cette(m, b, ensemble)?;
     Ok(ent(m.t.l(t, 4) as i32))
 }
-fn set_add(m: &mut Vm, b: u32, n: u32, c: bool) -> Res {
+fn set_add(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let v = a(m, b, n, 0);
     m.pw(b + 1, v);
     m.pw(b + 2, v);
-    map_set(m, b, 2, c)
+    let t = cette(m, b, true)?;
+    inscrire(m, b, 2, t)
 }
 fn map_neuve(m: &mut Vm, b: u32, n: u32, neuf: bool, forme: usize) -> Res {
     if !neuf {
         return Err(m.erreur("TypeError: Constructor requires 'new'"));
     }
     let r = m.t.neuf(k::MAP, 8);
+    if forme == rac::F_SET {
+        let h = m.t.l(r, 0);
+        m.t.e(r, 0, h | ENSEMBLE);
+    }
     m.t.e(r, 1, m.rac[forme]);
     (2..8).for_each(|i| m.t.e(r, i, 0));
     let x = a(m, b, n, 0);
-    if !matches!(x, INDEF | NUL) {
-        let (x, mut s) = objets::iterer(m, x)?;
-        while let Ok(v) = objets::iter_suivant(m, x, &mut s)? {
-            let (c, v) = if forme == rac::F_SET {
-                (v, v)
-            } else if m.t.est(v, k::TAB) {
-                let l = [m.el(v, 0), m.el(v, 1)].map(|x| if x == TROU { INDEF } else { x });
-                (l[0], l[1])
-            } else if m.t.est_objet(v) {
-                (m.lire_nom(v, "0")?, m.lire_nom(v, "1")?)
-            } else {
-                return Err(m.erreur("TypeError: Iterator value is not an entry object"));
-            };
-            m.pw(b, r);
-            m.pw(b + 1, c);
-            m.pw(b + 2, v);
-            map_set(m, b, 2, false)?;
+    remplir_collection(m, b, r, x, forme == rac::F_SET)?;
+    Ok(r)
+}
+/// Ferme l'itérateur `x` après une erreur, qui reste celle qu'on lance.
+fn fermer_iterateur(m: &mut Vm, x: V) {
+    let e = m.rac[rac::LEVE];
+    if m.t.est_objet(x) {
+        if let Ok(f) = m.lire_nom(x, "return") {
+            if m.appelable(f) {
+                let _ = m.appeler(f, x, &[]);
+            }
         }
     }
-    Ok(r)
+    m.rac[rac::LEVE] = e;
+}
+/// Ajoute à la collection `r` ce que rend `x`. `b` est la base du cadre, réemployée pour les ajouts.
+pub fn remplir_collection(m: &mut Vm, b: u32, r: R, x: V, ensemble: bool) -> Result<(), ()> {
+    if !matches!(x, INDEF | NUL) {
+        // `set` ou `add` redéfini (sous-classe, prototype retouché) : c'est lui qui remplit.
+        let ajout = m.lire_nom(r, if ensemble { "add" } else { "set" })?;
+        let code = if m.t.est(ajout, k::FON) { m.t.l(ajout, 3) } else { INDEF };
+        let d_origine = est_ent(code) && NATIFS.get(val_ent(code) as usize).is_some_and(|x| x.nom == if ensemble { "add" } else { "set" });
+        if !d_origine && !m.appelable(ajout) {
+            return Err(m.erreur("TypeError: adder is not a function"));
+        }
+        let (x, mut s) = objets::iterer(m, x)?;
+        while let Ok(v) = objets::iter_suivant(m, x, &mut s)? {
+            let (c, v) = if ensemble {
+                (v, v)
+            } else if m.t.est(v, k::TAB) && m.simple(v) && m.t.l(v, 0) & PERCE == 0 {
+                let l = [m.el(v, 0), m.el(v, 1)].map(|x| if x == TROU { INDEF } else { x });
+                (l[0], l[1])
+            } else {
+                let paire = if m.t.est_objet(v) {
+                    m.lire_nom(v, "0").and_then(|c| Ok((c, m.lire_nom(v, "1")?)))
+                } else {
+                    Err(m.erreur("TypeError: Iterator value is not an entry object"))
+                };
+                match paire {
+                    Ok(p) => p,
+                    Err(()) => return Err(fermer_iterateur(m, x)),
+                }
+            };
+            if d_origine {
+                m.pw(b, r);
+                m.pw(b + 1, c);
+                m.pw(b + 2, v);
+                inscrire(m, b, 2, r)?;
+            } else if let Err(()) = m.appeler(ajout, r, &[if ensemble { v } else { c }, v][..if ensemble { 1 } else { 2 }]) {
+                return Err(fermer_iterateur(m, x));
+            }
+        }
+    }
+    Ok(())
 }
 fn map_ctor(m: &mut Vm, b: u32, n: u32, neuf: bool) -> Res {
     map_neuve(m, b, n, neuf, rac::F_MAP)
@@ -574,16 +645,16 @@ fn est_tableau(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     while m.t.est(o, k::PROXY) {
         o = m.t.l(o, 3);
     }
-    Ok(bool_v(m.t.est(o, k::TAB) && m.t.l(o, 0) & ARGS == 0))
+    Ok(bool_v((m.t.est(o, k::TAB) && m.t.l(o, 0) & ARGS == 0) || o == m.rac[rac::P_TAB]))
 }
 fn tab_ctor(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    if n == 1 && est_ent(m.pl(b + 1)) {
-        let l = val_ent(m.pl(b + 1));
-        if l < 0 {
+    if let Some(x) = (n == 1).then(|| m.reel_de(m.pl(b + 1))).flatten() {
+        let l = x as u32;
+        if l as f64 != x {
             return Err(m.erreur("RangeError: Invalid array length"));
         }
-        let t = m.tableau((l as u32).min(1 << 16));
-        m.t.e(t, 4, l as u32);
+        let t = m.tableau(l.min(1 << 16));
+        m.t.e(t, 4, l);
         return Ok(t);
     }
     let t = m.tableau(n);
@@ -661,7 +732,10 @@ fn index_of(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 fn last_index_of(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (x, y) = (ce_tableau(m, b)?, a(m, b, n, 0));
-    for i in (0..m.t.l(x, 4)).rev() {
+    let l = m.t.l(x, 4) as i64;
+    let d = if n > 1 { val_ent(a(m, b, n, 1)) as i64 } else { l - 1 };
+    let d = if d < 0 { l + d } else { d.min(l - 1) };
+    for i in (0..(d + 1).max(0) as u32).rev() {
         let v = m.el(x, i);
         if v != TROU && m.strict(v, y) {
             return Ok(ent(i as i32));
@@ -672,7 +746,9 @@ fn last_index_of(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 fn includes(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (x, y) = (ce_tableau(m, b)?, a(m, b, n, 0));
     let nan = m.reel_de(y).is_some_and(f64::is_nan);
-    for i in 0..m.t.l(x, 4) {
+    let l = m.t.l(x, 4);
+    let d = a(m, b, n, 1);
+    for i in borne(m, d, l, 0)?..l {
         let v = m.el(x, i);
         let v = if v == TROU { INDEF } else { v };
         if m.strict(v, y) || (nan && m.reel_de(v).is_some_and(f64::is_nan)) {
@@ -1025,7 +1101,7 @@ pub static NATIFS: &[Natif] = &[
     n(OB, "setPrototypeOf", ob::set_proto), n(OB, "hasOwn", ob::has_own),
     n(PO, "hasOwnProperty", ob::has_own_), n(PO, "toString", ob::to_string), n(PO, "isPrototypeOf", ob::est_proto), n(PO, "propertyIsEnumerable", ob::enumerable),
     n(PO, "valueOf", ob::ceci), n(PO, "toLocaleString", tx::en_texte),
-    n(Dans("Array"), "isArray", est_tableau), it(Dans("Array"), "from", Genre::De), n(Dans("Symbol"), "for", symbol_for), n(Dans("Symbol"), "keyFor", ob::cle_de_symbole),
+    n(Dans("Array"), "isArray", est_tableau), n(Dans("Symbol"), "for", symbol_for), n(Dans("Symbol"), "keyFor", ob::cle_de_symbole),
     it(PF, "call", Genre::Appel), it(PF, "apply", Genre::Applique), n(PF, "bind", ob::bind), n(PF, "toString", ob::fon_texte),
     n(PT, "push", push), n(PT, "pop", pop), n(PT, "slice", slice), n(PT, "concat", concat), n(PT, "indexOf", index_of), n(PT, "lastIndexOf", last_index_of),
     n(PT, "includes", includes), n(PT, "splice", splice), n(PT, "shift", shift), n(PT, "unshift", unshift), n(PT, "fill", fill), n(PT, "sort", sort),
@@ -1033,8 +1109,8 @@ pub static NATIFS: &[Natif] = &[
     it(PT, "forEach", Genre::ForEach), it(PT, "reduce", Genre::Reduce), it(PT, "some", Genre::Some), it(PT, "every", Genre::Every),
     it(PT, "find", Genre::Find), it(PT, "findIndex", Genre::FindIndex),
     n(PM, "set", map_set), n(PM, "get", map_get), n(PM, "has", map_has), n(PM, "delete", map_delete), n(PM, "clear", map_vide), it(PM, "forEach", Genre::MapForEach),
-    n(PE, "add", set_add), n(PE, "has", map_has), n(PE, "delete", map_delete), n(PE, "clear", map_vide), it(PE, "forEach", Genre::MapForEach),
-    n(PM, "\0size", map_taille), n(PE, "\0size", map_taille),
+    n(PE, "add", set_add), n(PE, "has", set_has), n(PE, "delete", set_delete), n(PE, "clear", set_vide), it(PE, "forEach", Genre::SetForEach),
+    n(PM, "\0size", map_taille), n(PE, "\0size", set_taille),
     n(PS, "slice", slice), n(PS, "indexOf", tx::index_of), n(PS, "charCodeAt", char_code), n(PS, "split", tx::split),
     n(PS, "toUpperCase", tx::maj), n(PS, "toLowerCase", tx::min), n(PS, "toLocaleUpperCase", tx::maj), n(PS, "toLocaleLowerCase", tx::min),
     n(PS, "toString", tx::texte_simple), n(PS, "valueOf", tx::texte_simple), n(PS, "charAt", tx::char_at), n(PS, "at", tx::at), n(PS, "codePointAt", tx::code_point_at),
@@ -1072,11 +1148,24 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher),
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
-    n(IN, "estConstructeur", est_constructeur), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
+    n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
 ];
 fn est_constructeur(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let f = a(m, b, n, 0);
     Ok(bool_v(m.constructeur(f)))
+}
+/// Un constructeur `Array` venu d'un autre royaume (`$262.createRealm`).
+fn autre_royaume(_: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    Ok(FAUX)
+}
+/// `N.nommer(fonction, nom)`
+fn nommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (f, s) = (a(m, b, n, 0), a(m, b, n, 1));
+    let c = m.rac[rac::A_NAME];
+    m.poser_nom_longueur(f);
+    let s = m.t.plat(s);
+    m.redefinir(f, c, s, CACHEE | crate::vm::LECTURE);
+    Ok(INDEF)
 }
 fn peut_attendre(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     Ok(bool_v(m.peut_attendre))
@@ -1129,6 +1218,7 @@ pub fn installer(m: &mut Vm) {
     }
     let vide = m.rac[rac::T_VIDE];
     m.definir(m.rac[rac::P_TXT], m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
+    m.definir(m.rac[rac::P_TAB], m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::FIXE);
     let pf = m.rac[rac::P_FON];
     m.definir(pf, m.rac[rac::A_LENGTH], ent(0), CACHEE | crate::vm::LECTURE);
     m.definir(pf, m.rac[rac::A_NAME], vide, CACHEE | crate::vm::LECTURE);

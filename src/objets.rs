@@ -470,7 +470,14 @@ fn proto_vu(m: &mut Vm, o: V) -> Rs<V> {
 fn pas(m: &mut Vm, c: R) -> Rs<Result<V, V>> {
     let (g, s) = (val_ent(m.t.l(c, 2)), m.t.l(c, 3));
     if (3..=5).contains(&g) || g == 7 {
-        let Some((x, v)) = map_avance(m, c) else { return Ok(Err(INDEF)) };
+        // Un parcours épuisé le reste, même si la collection grandit ensuite.
+        if s == INDEF {
+            return Ok(Err(INDEF));
+        }
+        let Some((x, v)) = map_avance(m, c) else {
+            m.t.e(c, 3, INDEF);
+            return Ok(Err(INDEF));
+        };
         return Ok(Ok(match g {
             4 => x,
             5 => v,
@@ -537,7 +544,7 @@ pub fn iterer(m: &mut Vm, o: V) -> Rs<(V, V)> {
     if f == m.rac[rac::ITER_TAB] && m.simple(o) {
         return Ok((o, ent(0)));
     }
-    if m.t.est(o, k::MAP) && (f == m.rac[rac::ITER_MAP] || f == m.rac[rac::ITER_SET]) {
+    if m.t.est(o, k::MAP) && (f == m.rac[rac::ITER_MAP] && m.t.l(o, 0) & ENSEMBLE == 0 || f == m.rac[rac::ITER_SET] && m.t.l(o, 0) & ENSEMBLE != 0) {
         let g = if f == m.rac[rac::ITER_MAP] { 3 } else { 4 };
         let tb = m.t.l(o, 3);
         return Ok((vals_de(m, &[ent(g), o, tb, ent(0)]), ent(0)));
@@ -669,11 +676,23 @@ pub fn tableau_de(m: &mut Vm, x: V) -> Res {
 /// N.iterateur(prototype, genre, source)
 pub fn iterateur(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (p, g, s) = (a(m, b, n, 0), a(m, b, n, 1), a(m, b, n, 2));
-    let map = (3..=5).contains(&val_ent(g)) || g == ent(7);
-    if map && !m.t.est(s, k::MAP) {
+    let map = (3..=5).contains(&val_ent(g)) || g == ent(7) || g == ent(8);
+    // Le genre 8 désigne les valeurs d'un `Set`, parcourues comme des clés.
+    let ensemble = g == ent(7) || g == ent(8);
+    let g = if g == ent(8) { ent(4) } else { g };
+    if map && !crate::natif::est_collection(m, s, ensemble) {
         return Err(m.erreur("TypeError: Method called on incompatible receiver"));
     }
-    let s = if g == ent(6) { m.txt(s)? } else { s };
+    let s = if g == ent(6) {
+        m.txt(s)?
+    } else if !map && !m.t.est_objet(s) {
+        if matches!(s, INDEF | NUL) {
+            return Err(m.erreur("TypeError: Cannot convert undefined or null to object"));
+        }
+        emballer(m, s)
+    } else {
+        s
+    };
     let tb = if map { m.t.l(s, 3) } else { 0 };
     let c = vals_de(m, &[g, s, tb, ent(0)]);
     let f = m.forme_racine(p, 1);
