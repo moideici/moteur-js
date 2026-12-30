@@ -25,7 +25,7 @@ fn temp(n: &str, s: &str) -> String {
 
 #[test]
 fn comme_node() {
-    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses"] {
+    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses", "bigint"] {
         let att = std::fs::read_to_string(ici(&format!("tests/cas/{c}.txt"))).unwrap();
         let f = ici(&format!("tests/cas/{c}.js"));
         assert_eq!(lancer(&[&f]).0, att, "{c}");
@@ -92,7 +92,7 @@ fn react_repris_ailleurs() {
 
 #[test]
 fn erreurs_sans_plantage() {
-    for (s, m) in [("null.x", "Cannot read"), ("(function f() { f(); })()", "call stack"), ("throw 1", "1"), ("var a = 10n;", "non géré"), ("let = = 3", "SyntaxError")] {
+    for (s, m) in [("null.x", "Cannot read"), ("(function f() { f(); })()", "call stack"), ("throw 1", "1"), ("class A extends Object { constructor() { (() => super())(); } } new A()", "non géré"), ("throw 10n ** 3n", "1000"), ("let = = 3", "SyntaxError")] {
         let (r, ok) = lancer(&[&temp("e.js", s)]);
         assert!(!ok && r.contains(m), "{s} → {r}");
     }
@@ -108,4 +108,17 @@ throw [q(this), q((0, eval)('"use strict";this')), q(G.eval('this')), q(eval('th
     q(function () { return (0, eval)('this'); }()), q(Function('"use strict";return this')()), q(Function('return this')()), o.m(), eval(42)].join(' ')"#;
     let (r, _) = lancer(&[&temp("this.js", s)]);
     assert!(r.contains("g g g g g u u u g u g true 42"), "{r}");
+}
+
+/// Plus de 65 536 lectures et écritures dans une fonction : les caches se partagent.
+#[test]
+fn beaucoup_de_proprietes() {
+    let mut s = String::from("function f(o) { var t = 0;\n");
+    for i in 0..50000 {
+        s += &format!("o.p{k}={k}; t += o.p{k} + ({{a: 1, b: o}}).b.p{k};\n", k = i % 500);
+    }
+    s += "return t } var o = {}; print([f(o), f(o), Object.keys(o).length].join(' '))";
+    let f = temp("caches.js", &s);
+    assert_eq!(lancer(&[&f]).0, "24950000 24950000 500\n");
+    assert_eq!(lancer(&["--torture", &f]).0, "24950000 24950000 500\n");
 }

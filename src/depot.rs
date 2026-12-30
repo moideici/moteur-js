@@ -96,6 +96,10 @@ pub fn encoder(p: &Programme, noms: &[String], decalage: u32) -> Option<Vec<u8>>
                     o.push(3);
                     o.extend(x.to_le_bytes())
                 }
+                Constante::Grand(s) => {
+                    o.push(5);
+                    etxt(&mut o, s)
+                }
                 Constante::Fonction(n) => {
                     o.push(4);
                     e32(&mut o, *n)
@@ -178,6 +182,7 @@ pub fn decoder(b: &[u8], m: &mut dyn Globales, decalage: u32) -> Option<Programm
                 }
                 3 => Constante::Reel(l.u64()?),
                 4 => Constante::Fonction(l.u32()? as usize),
+                5 => Constante::Grand(l.txt()?.to_string()),
                 _ => return None,
             });
         }

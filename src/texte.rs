@@ -1198,7 +1198,7 @@ struct Ecrit {
 /// Faux : valeur sans équivalent.
 fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
     let mut v = v;
-    if m.t.est_objet(v) {
+    if m.t.est_objet(v) || m.t.est(v, k::BIG) {
         let f = m.lire(v, e.a_json)?;
         if m.appelable(f) {
             let c = m.txt(cle)?;
@@ -1212,7 +1212,7 @@ fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
     if m.t.est(v, k::OBJ) {
         if let Some(x) = m.propre(v, m.rac[rac::S_INTERNE]) {
             let p = m.proto_de(v);
-            if [rac::P_TXT, rac::P_NUM, rac::P_BOOL].iter().any(|&i| m.rac[i] == p) {
+            if [rac::P_TXT, rac::P_NUM, rac::P_BOOL, rac::P_BIG].iter().any(|&i| m.rac[i] == p) {
                 v = x;
             }
         }
@@ -1224,6 +1224,7 @@ fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
         INDEF | TROU => return Ok(false),
         _ if est_ent(v) => e.o.push_str(&val_ent(v).to_string()),
         _ if m.t.est_texte(v) => citer(&mut e.o, m, v),
+        _ if m.t.est(v, k::BIG) => return Err(m.erreur("TypeError: Do not know how to serialize a BigInt")),
         _ if m.t.est(v, k::NUM) => {
             let x = m.t.lire_reel(v);
             e.o.push_str(&if x.is_finite() { crate::vm::ecrire_nombre(x) } else { "null".into() });

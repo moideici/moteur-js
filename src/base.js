@@ -25,6 +25,9 @@
   mettre(Set.prototype, { [I]: Set.prototype.values, keys: Set.prototype.values });
   N.racine('set', Set.prototype.values);
   mettre(String.prototype, { [I]() { return iterateur(pTxt, 6, this); } });
+  marque(BigInt.prototype, 'BigInt');
+  const unBig = BigInt.prototype.valueOf;
+  mettre(BigInt.prototype, { toLocaleString() { return String(unBig.call(this)).replace(/\B(?=(\d{3})+$)/g, ' '); } });
   marque(Map.prototype, 'Map'); marque(Set.prototype, 'Set'); marque(Math, 'Math'); marque(JSON, 'JSON'); marque(Reflect, 'Reflect'); marque(Symbol.prototype, 'Symbol');
   const tous = String.prototype.matchAll;
   mettre(String.prototype, { matchAll(r) { return iterateur(pReg, 0, tous.call(this, r)); } });
@@ -253,12 +256,13 @@
     return o;
   };
   const lireReel = (o, e, m) => { let v = 0; const n = o.length, k = m - m % 8; for (let i = k / 8 - 1; i >= 0; i--) v = v * 256 + o[i]; let h = 0; for (let i = n - 1; i >= k / 8; i--) h = h * 256 + o[i]; const M = h % 2 ** (m % 8) * 2 ** k + v; h = Math.floor(h / 2 ** (m % 8)); const max = (1 << e) - 1, E = h % (max + 1), s = h > max ? -1 : 1; if (E === max) return M ? NaN : s * Infinity; return s * (E ? (1 + M / 2 ** m) * 2 ** (E - (max >> 1)) : M / 2 ** m * 2 ** (1 - (max >> 1))); };
-  const entiers = (n, signe) => [(v) => { const o = []; v = Math.trunc(v); if (v - v !== 0) v = 0; v %= 2 ** (8 * n); if (v < 0) v += 2 ** (8 * n); for (let i = 0; i < n; i++) { o.push(v % 256); v = Math.floor(v / 256); } return o; }, (o) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + o[i]; return signe && v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v; }];
-  const GENRES = { Int8: [1, ...entiers(1, true)], Uint8: [1, ...entiers(1)], Uint8Clamped: [1, (v) => { v = Math.min(255, Math.max(0, +v || 0)); const f = Math.floor(v), r = v - f; return [r > 0.5 || r === 0.5 && f % 2 ? f + 1 : f]; }, (o) => o[0]], Int16: [2, ...entiers(2, true)], Uint16: [2, ...entiers(2)], Int32: [4, ...entiers(4, true)], Uint32: [4, ...entiers(4)], Float32: [4, (v) => reel([], +v, 8, 23), (o) => lireReel(o, 8, 23)], Float64: [8, (v) => reel([], +v, 11, 52), (o) => lireReel(o, 11, 52)] };
+  const entiers = (n, signe) => [(v) => { const o = []; v = Math.trunc(+v); if (v - v !== 0) v = 0; v %= 2 ** (8 * n); if (v < 0) v += 2 ** (8 * n); for (let i = 0; i < n; i++) { o.push(v % 256); v = Math.floor(v / 256); } return o; }, (o) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + o[i]; return signe && v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v; }];
+  const huit = (signe) => [(v) => { let x = BigInt.asUintN(64, v); const o = []; for (let i = 0; i < 8; i++) { o.push(Number(x & 255n)); x >>= 8n; } return o; }, (o) => { let v = 0n; for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(o[i]); return signe ? BigInt.asIntN(64, v) : v; }];
+  const GENRES = { BigInt64: [8, ...huit(true)], BigUint64: [8, ...huit(false)], Int8: [1, ...entiers(1, true)], Uint8: [1, ...entiers(1)], Uint8Clamped: [1, (v) => { v = Math.min(255, Math.max(0, +v || 0)); const f = Math.floor(v), r = v - f; return [r > 0.5 || r === 0.5 && f % 2 ? f + 1 : f]; }, (o) => o[0]], Int16: [2, ...entiers(2, true)], Uint16: [2, ...entiers(2)], Int32: [4, ...entiers(4, true)], Uint32: [4, ...entiers(4)], Float32: [4, (v) => reel([], +v, 8, 23), (o) => lireReel(o, 8, 23)], Float64: [8, (v) => reel([], +v, 11, 52), (o) => lireReel(o, 11, 52)] };
   const rang = (c) => { if (typeof c !== 'string') return -1; const c0 = c.charCodeAt(0); if (!(c0 >= 48 && c0 <= 57)) return -1; const i = +c; return i >= 0 && String(i) === c ? i : -1; };
   const PIEGES = {
     get(o, c, r) { const i = rang(c); if (i < 0) return Reflect.get(o, c, r); const v = o.vue; if (i < v.n && !v.o.vide) return v.lire(v.o.slice(v.d + i * v.t, v.d + i * v.t + v.t)); },
-    set(o, c, x, r) { const i = rang(c); if (i < 0) return Reflect.set(o, c, x, o); const v = o.vue; if (i < v.n && !v.o.vide) { const l = v.ecrire(+x); for (let j = 0; j < v.t; j++) v.o[v.d + i * v.t + j] = l[j]; } return true; },
+    set(o, c, x, r) { const i = rang(c); if (i < 0) return Reflect.set(o, c, x, o); const v = o.vue; if (i < v.n && !v.o.vide) { const l = v.ecrire(x); for (let j = 0; j < v.t; j++) v.o[v.d + i * v.t + j] = l[j]; } return true; },
     has(o, c) { const i = rang(c); return i < 0 ? c in o : i < o.vue.n; },
     ownKeys(o) { const l = []; for (let i = 0; i < o.vue.n; i++) l.push(String(i)); return l; },
     getOwnPropertyDescriptor(o, c) { const i = rang(c); if (i < 0) return Object.getOwnPropertyDescriptor(o, c); if (i < o.vue.n) return { value: PIEGES.get(o, c), writable: true, enumerable: true, configurable: true }; },
@@ -286,13 +290,13 @@
   }
   const emprunts = {};
   for (const n of ['at', 'copyWithin', 'every', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'forEach', 'includes', 'indexOf', 'join', 'lastIndexOf', 'reduce', 'reduceRight', 'reverse', 'some', 'values', 'keys', 'entries']) emprunts[n] = PT[n];
-  emprunts.sort = function (f) { return PT.sort.call(this, f || ((a, b) => a - b)); };
+  emprunts.sort = function (f) { return PT.sort.call(this, f || ((a, b) => a < b ? -1 : a > b ? 1 : a - b || 0)); };
   emprunts[I] = PT.values;
   mettre(TypedArray.prototype, emprunts);
   const types = {};
   for (const g in GENRES) { const n = g.replace('Clamped', '') + (g === 'Uint8Clamped' ? 'ClampedArray' : 'Array'); const C = { [n]: class extends TypedArray {} }[n]; Object.defineProperty(C, 'genre', { value: g }); Object.defineProperty(C, 'BYTES_PER_ELEMENT', { value: GENRES[g][0] }); types[n] = C; }
   const DataView = classe('DataView', class DataView { constructor(b, d = 0, n = b.byteLength - d) { this.buffer = b; this.byteOffset = d; this.byteLength = n; } });
-  for (const g in GENRES) if (g !== 'Uint8Clamped') { const [t, ecrire, lire] = GENRES[g]; mettre(DataView.prototype, { ['get' + g](i, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = TAMPON.get(this.buffer).slice(this.byteOffset + i, this.byteOffset + i + t); return lire(le ? l : l.reverse()); }, ['set' + g](i, v, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = ecrire(+v), o = TAMPON.get(this.buffer); if (!le) l.reverse(); for (let j = 0; j < t; j++) o[this.byteOffset + i + j] = l[j]; } }); }
+  for (const g in GENRES) if (g !== 'Uint8Clamped') { const [t, ecrire, lire] = GENRES[g]; mettre(DataView.prototype, { ['get' + g](i, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = TAMPON.get(this.buffer).slice(this.byteOffset + i, this.byteOffset + i + t); return lire(le ? l : l.reverse()); }, ['set' + g](i, v, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = ecrire(v), o = TAMPON.get(this.buffer); if (!le) l.reverse(); for (let j = 0; j < t; j++) o[this.byteOffset + i + j] = l[j]; } }); }
 
   mettre(global, { Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, DataView, ...types });
 })(__interne, globalThis);

@@ -78,6 +78,8 @@ pub mod k {
     pub const CODE: u8 = 15;
     /// Cellule déplacée : [nouvelle place]
     pub const PARTIE: u8 = 16;
+    /// `BigInt` : [nombre de mots, signe, mots…]
+    pub const BIG: u8 = 17;
 }
 pub const RETENUE: u32 = 1 << 8;
 /// Texte unique : comparable par référence.
@@ -246,6 +248,7 @@ impl Tas {
             k::T8 => 3 + n.div_ceil(4),
             k::T16 => 3 + n.div_ceil(2),
             k::BRUT => 2 + n.div_ceil(4),
+            k::BIG => 3 + n,
             _ => unreachable!("grande cellule"),
         };
         (m + 1) & !1

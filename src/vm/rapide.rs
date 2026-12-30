@@ -207,7 +207,7 @@ unsafe fn vrai(b: *mut u8, v: V) -> Option<bool> {
     }
     match sorte(b, v) {
         k::NUM => None,
-        k::T8 | k::T16 | k::CORDE => Some(l(b, v, 1) != 0),
+        k::T8 | k::T16 | k::CORDE | k::BIG => Some(l(b, v, 1) != 0),
         _ => Some(true),
     }
 }
@@ -233,7 +233,8 @@ unsafe fn type_de(b: *mut u8, v: V) -> Option<usize> {
         t[k::NUM as usize] = 3;
         t[k::SYM as usize] = 5;
         t[k::FON as usize] = 6;
-        t[k::PROXY as usize] = 7;
+        t[k::PROXY as usize] = 8;
+        t[k::BIG as usize] = 7;
         t
     };
     if est_ent(v) {
@@ -248,7 +249,7 @@ unsafe fn type_de(b: *mut u8, v: V) -> Option<usize> {
         });
     }
     let t = T[sorte(b, v) as usize & 31] as usize;
-    if t == 7 { None } else { Some(t) }
+    if t == 8 { None } else { Some(t) }
 }
 
 #[inline(always)]
@@ -699,7 +700,7 @@ ops! {$ m pc r b e i a bb c;
     #[inline(never)] direct reels {
         let op = i as u16;
         let Some(x) = reel(b, g!(bb)) else { lent!() };
-        let y = if op == Op::AddI as u16 { c as u16 as i16 as f64 } else { let Some(y) = reel(b, g!(c)) else { lent!() }; y };
+        let y = if op == Op::AddI as u16 || op == Op::Inc as u16 { c as u16 as i16 as f64 } else { let Some(y) = reel(b, g!(c)) else { lent!() }; y };
         let z = if op == Op::Sous as u16 { x - y } else if op == Op::Mult as u16 { x * y } else if op == Op::Div as u16 { x / y } else { x + y };
         s!(a, (*m).t.nombre(z))
     }
@@ -725,6 +726,10 @@ ops! {$ m pc r b e i a bb c;
         let x = g!(bb);
         if !est_ent(x) { lent!() }
         s!(a, ent(val_ent(x) & c as u16 as i16 as i32))
+    }
+    direct numerique {
+        if !est_ent(g!(bb)) { lent!() }
+        s!(a, g!(bb))
     }
     direct num {
         if !est_ent(g!(bb)) { lent!(num_lent) }
@@ -864,7 +869,7 @@ static TABLE: [F; 256] = {
         EcrireCtx ecrire_ctx; OuvrirCtx ouvrir_ctx; FermerCtx fermer_ctx; NeufObj neuf_obj; NeufTab neuf_tab; Pousser pousser;
         Fermeture fermeture; Lire lire; Ecrire ecrire::<false>; Definir ecrire::<true>; Longueur longueur; LireEl lire_el; EcrireEl ecrire_el;
         Appel appel::<false>; AppelNu appel::<true>; Rendre rendre::<false>; RendreIndef rendre::<true>;
-        Add add; AddI add_i; Sous sous; Mult mult; Div reels; Mod modulo; EtK et_k; Num num;
+        Add add; AddI add_i; Inc add_i; Numerique numerique; Sous sous; Mult mult; Div reels; Mod modulo; EtK et_k; Num num;
         Et bits::<ET>; Ou bits::<OU>; Oux bits::<OUX>; Gauche bits::<GAUCHE>; Droite bits::<DROITE>; DroiteNS droite_ns;
         Lt compare::<LT>; Le compare::<LE>; Gt compare::<GT>; Ge compare::<GE>;
         SautLt saut_compare::<LT, true>; SautLe saut_compare::<LE, true>; SautGt saut_compare::<GT, true>; SautGe saut_compare::<GE, true>;

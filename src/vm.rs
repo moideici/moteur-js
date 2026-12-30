@@ -2,6 +2,7 @@
 //! (`map`, `reduce`…) vers leur fonction de rappel, n'empilent rien côté Rust.
 use crate::code::*;
 use crate::compile::{self, Globales, TYPES};
+use crate::grand;
 use crate::{depot, objets};
 use crate::natif::{self, Genre};
 use crate::tas::*;
@@ -34,7 +35,6 @@ pub mod rac {
     pub const A_NAME: usize = 18;
     pub const A_MESSAGE: usize = 19;
     pub const T_VIDE: usize = 20;
-    pub const TYPES: usize = 21;
     pub const T_VRAI: usize = 28;
     pub const T_FAUX: usize = 29;
     pub const T_NUL: usize = 30;
@@ -92,7 +92,10 @@ pub mod rac {
     pub const HOTE_SUITE: usize = 118;
     /// Fonction de l'hôte pour un nom global inconnu (`<div id=x>`) : rend une valeur ou lève l'erreur.
     pub const NOMMEUR: usize = 127;
-    pub const N: usize = 128;
+    /// Les noms que rend `typeof`.
+    pub const TYPES: usize = 128;
+    pub const P_BIG: usize = 136;
+    pub const N: usize = 137;
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +319,7 @@ impl Vm {
         let f = m.forme_racine(NUL, 8);
         m.rac[rac::P_OBJ] = m.objet_de(f);
         let po = m.rac[rac::P_OBJ];
-        for p in [rac::P_FON, rac::P_TAB, rac::P_MAP, rac::P_TXT, rac::P_NUM, rac::P_ERR, rac::P_SYM, rac::P_BOOL, rac::P_SET, rac::P_DATE, rac::P_REGEX, rac::P_PROMESSE, rac::P_GEN] {
+        for p in [rac::P_FON, rac::P_TAB, rac::P_MAP, rac::P_TXT, rac::P_NUM, rac::P_ERR, rac::P_SYM, rac::P_BOOL, rac::P_SET, rac::P_DATE, rac::P_REGEX, rac::P_PROMESSE, rac::P_GEN, rac::P_BIG] {
             let f = m.forme_racine(po, 8);
             m.rac[p] = m.objet_de(f);
         }
@@ -892,7 +895,7 @@ impl Vm {
             return v == VRAI;
         }
         match self.t.sorte(v) {
-            k::T8 | k::T16 | k::CORDE => self.t.l(v, 1) != 0,
+            k::T8 | k::T16 | k::CORDE | k::BIG => self.t.l(v, 1) != 0,
             k::NUM => {
                 let x = self.t.lire_reel(v);
                 x != 0.0 && !x.is_nan()
@@ -934,6 +937,7 @@ impl Vm {
                 }
             }
             _ if self.t.sorte(v) == k::SYM => return Err(self.erreur("TypeError: Cannot convert a Symbol value to a number")),
+            _ if self.t.sorte(v) == k::BIG => return Err(self.erreur("TypeError: Cannot convert a BigInt value to a number")),
             _ => {
                 let p = self.primitif(v, 1)?;
                 return self.num(p);
@@ -949,12 +953,6 @@ impl Vm {
             return 0;
         }
         (x.trunc() % 4294967296.0) as i64 as i32
-    }
-    fn bits(&mut self, v: V) -> Result<i32, ()> {
-        if est_ent(v) {
-            return Ok(val_ent(v));
-        }
-        Ok(Self::i32_de(self.num(v)?))
     }
     pub fn txt_ent(&mut self, i: i32) -> R {
         let mut b = [0u8; 12];
@@ -990,6 +988,7 @@ impl Vm {
                     self.t.texte(&s)
                 }
                 k::SYM => return Err(self.erreur("TypeError: Cannot convert a Symbol value to a string")),
+                k::BIG => return grand::texte(self, v),
                 sorte => {
                     // Une valeur interne du moteur ne devrait pas arriver ici : une erreur, pas une récursion sans fin.
                     if !self.t.est_objet(v) {
@@ -1106,6 +1105,7 @@ impl Vm {
                 k::NUM => 3,
                 k::SYM => 5,
                 k::FON => 6,
+                k::BIG => 7,
                 k::PROXY if self.appelable(v) => 6,
                 _ => 1,
             },
@@ -1133,7 +1133,7 @@ impl Vm {
         }
         match (self.reel_de(a), self.reel_de(b)) {
             (Some(x), Some(y)) => x == y,
-            _ => false,
+            _ => self.t.est(a, k::BIG) && self.t.est(b, k::BIG) && grand::memes(&self.t, a, b),
         }
     }
     fn laxiste(&mut self, a: V, b: V) -> Result<bool, ()> {
@@ -1151,6 +1151,9 @@ impl Vm {
         if self.t.est(a, k::SYM) || self.t.est(b, k::SYM) {
             return Ok(false);
         }
+        if self.t.est(a, k::BIG) || self.t.est(b, k::BIG) {
+            return grand::egal(self, a, b);
+        }
         Ok(self.num(a)? == self.num(b)?)
     }
     pub fn comparer(&mut self, a: V, b: V) -> Result<Option<std::cmp::Ordering>, ()> {
@@ -1165,6 +1168,9 @@ impl Vm {
             }
             let u = |t: &Tas, r: R| if t.sorte(r) == k::T8 { t.oct(r).iter().map(|&c| c as u16).collect() } else { t.uni(r).to_vec() };
             return Ok(Some(u(&self.t, a).cmp(&u(&self.t, b))));
+        }
+        if self.t.est(a, k::BIG) || self.t.est(b, k::BIG) {
+            return grand::comparer(self, a, b);
         }
         Ok(self.num(a)?.partial_cmp(&self.num(b)?))
     }
@@ -1182,6 +1188,7 @@ impl Vm {
             s if s <= k::PROXY => self.t.l(self.t.l(v, 1), 1),
             k::T8 | k::T16 | k::CORDE => self.rac[rac::P_TXT],
             k::NUM => self.rac[rac::P_NUM],
+            k::BIG => self.rac[rac::P_BIG],
             _ => self.rac[rac::P_SYM],
         }
     }
@@ -1731,6 +1738,7 @@ impl Vm {
                         x
                     }
                     Constante::Reel(b) => self.t.reel(f64::from_bits(*b)),
+                    Constante::Grand(s) => grand::neuf(self, &grand::analyser(s).unwrap_or_default()).unwrap_or(INDEF),
                     Constante::Fonction(n) => codes[*n],
                 };
                 self.t.ev(cs, 2 + j, v);
@@ -2361,19 +2369,23 @@ impl Vm {
                         let z = (val_ent(x) as i64) $op (val_ent(y) as i64);
                         if tient(z) { s!(a, ent(z as i32)); continue; }
                     }
-                    let (x, y) = (ou!(self.num(x)), ou!(self.num(y)));
-                    s!(a, self.t.nombre(x $op y));
+                    match (self.reel_de(x), self.reel_de(y)) {
+                        (Some(x), Some(y)) => s!(a, self.t.nombre(x $op y)),
+                        _ => s!(a, ou!(grand::operer(self, Op::$f, x, y))),
+                    }
                 }};
             }
             macro_rules! bits {
-                ($op:tt) => {{
+                ($f:ident, $op:tt) => {{
                     decoder!(a, bb, c);
                     let (x, y) = (g!(bb), g!(c));
                     if x & y & 1 != 0 {
                         s!(a, ent(val_ent(x) $op val_ent(y)));
                     } else {
-                        let (x, y) = (ou!(self.bits(x)), ou!(self.bits(y)));
-                        s!(a, self.t.nombre((x $op y) as f64));
+                        match (self.reel_de(x), self.reel_de(y)) {
+                            (Some(x), Some(y)) => s!(a, self.t.nombre((Self::i32_de(x) $op Self::i32_de(y)) as f64)),
+                            _ => s!(a, ou!(grand::operer(self, Op::$f, x, y))),
+                        }
                     }
                 }};
             }
@@ -2833,6 +2845,23 @@ impl Vm {
                     let x = ou!(self.num(x));
                     s!(a, self.t.nombre(x + n as f64));
                 }
+                Op::Inc => {
+                    decoder!(a, bb, c);
+                    s!(a, ou!(grand::unaire(self, Op::Inc, g!(bb), c as u16 as i16 as i32)));
+                }
+                Op::Numerique => {
+                    decoder!(a, bb, c);
+                    let x = g!(bb);
+                    if self.reel_de(x).is_some() {
+                        s!(a, x);
+                    } else {
+                        let v = match ou!(grand::numerique(self, x)) {
+                            grand::Num::F(x) => self.t.nombre(x),
+                            grand::Num::B(x) => ou!(grand::neuf(self, &x)),
+                        };
+                        s!(a, v);
+                    }
+                }
                 Op::Sous => {
                     decoder!(a, bb, c);
                     arith!(Sous, -)
@@ -2848,14 +2877,18 @@ impl Vm {
                             continue;
                         }
                     }
-                    let (x, y) = (ou!(self.num(x)), ou!(self.num(y)));
-                    s!(a, self.t.nombre(x * y));
+                    match (self.reel_de(x), self.reel_de(y)) {
+                        (Some(x), Some(y)) => s!(a, self.t.nombre(x * y)),
+                        _ => s!(a, ou!(grand::operer(self, Op::Mult, x, y))),
+                    }
                 }
                 Op::Div => {
                     decoder!(a, bb, c);
                     let (x, y) = (g!(bb), g!(c));
-                    let (x, y) = (ou!(self.num(x)), ou!(self.num(y)));
-                    s!(a, self.t.nombre(x / y));
+                    match (self.reel_de(x), self.reel_de(y)) {
+                        (Some(x), Some(y)) => s!(a, self.t.nombre(x / y)),
+                        _ => s!(a, ou!(grand::operer(self, Op::Div, x, y))),
+                    }
                 }
                 Op::Mod => {
                     decoder!(a, bb, c);
@@ -2864,18 +2897,19 @@ impl Vm {
                         s!(a, ent(val_ent(x) % val_ent(y)));
                         continue;
                     }
-                    let (x, y) = (ou!(self.num(x)), ou!(self.num(y)));
-                    s!(a, self.t.nombre(x % y));
+                    match (self.reel_de(x), self.reel_de(y)) {
+                        (Some(x), Some(y)) => s!(a, self.t.nombre(x % y)),
+                        _ => s!(a, ou!(grand::operer(self, Op::Mod, x, y))),
+                    }
                 }
                 Op::Puis => {
                     decoder!(a, bb, c);
                     let (x, y) = (g!(bb), g!(c));
-                    let (x, y) = (ou!(self.num(x)), ou!(self.num(y)));
-                    s!(a, self.t.nombre(if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) { f64::NAN } else { x.powf(y) }));
+                    s!(a, ou!(grand::operer(self, Op::Puis, x, y)));
                 }
                 Op::Et => {
                     decoder!(a, bb, c);
-                    bits!(&)
+                    bits!(Et, &)
                 }
                 Op::EtK => {
                     decoder!(a, bb, c);
@@ -2883,32 +2917,21 @@ impl Vm {
                     if est_ent(x) {
                         s!(a, ent(val_ent(x) & y));
                     } else {
-                        let x = ou!(self.bits(x));
-                        s!(a, self.t.nombre((x & y) as f64));
+                        s!(a, ou!(grand::operer(self, Op::Et, x, ent(y))));
                     }
                 }
                 Op::Ou => {
                     decoder!(a, bb, c);
-                    bits!(|)
+                    bits!(Ou, |)
                 }
                 Op::Oux => {
                     decoder!(a, bb, c);
-                    bits!(^)
+                    bits!(Oux, ^)
                 }
-                Op::Gauche => {
+                op @ (Op::Gauche | Op::Droite | Op::DroiteNS) => {
                     decoder!(a, bb, c);
-                    let (x, y) = (ou!(self.bits(g!(bb))), ou!(self.bits(g!(c))));
-                    s!(a, self.t.nombre(x.wrapping_shl(y as u32 & 31) as f64));
-                }
-                Op::Droite => {
-                    decoder!(a, bb, c);
-                    let (x, y) = (ou!(self.bits(g!(bb))), ou!(self.bits(g!(c))));
-                    s!(a, self.t.nombre((x >> (y & 31)) as f64));
-                }
-                Op::DroiteNS => {
-                    decoder!(a, bb, c);
-                    let (x, y) = (ou!(self.bits(g!(bb))), ou!(self.bits(g!(c))));
-                    s!(a, self.t.nombre((x as u32 >> (y & 31)) as f64));
+                    let (x, y) = (g!(bb), g!(c));
+                    s!(a, ou!(grand::operer(self, op, x, y)));
                 }
                 Op::Lt => {
                     decoder!(a, bb, c);
@@ -2948,8 +2971,11 @@ impl Vm {
                 }
                 Op::Neg => {
                     decoder!(a, bb, c);
-                    let x = ou!(self.num(g!(bb)));
-                    s!(a, self.t.nombre(-x));
+                    let x = g!(bb);
+                    match self.reel_de(x) {
+                        Some(x) => s!(a, self.t.nombre(-x)),
+                        None => s!(a, ou!(grand::unaire(self, Op::Neg, x, 0))),
+                    }
                 }
                 Op::Num => {
                     decoder!(a, bb, c);
@@ -2963,8 +2989,7 @@ impl Vm {
                 }
                 Op::NonBits => {
                     decoder!(a, bb, c);
-                    let x = ou!(self.bits(g!(bb)));
-                    s!(a, self.t.nombre(!x as f64));
+                    s!(a, ou!(grand::unaire(self, Op::NonBits, g!(bb), 0)));
                 }
                 Op::TypeDe => {
                     decoder!(a, bb, c);
@@ -3629,8 +3654,7 @@ impl Vm {
             let b = self.txt(y)?;
             return self.coller(a, b);
         }
-        let (a, b) = (self.num(x)?, self.num(y)?);
-        Ok(self.t.nombre(a + b))
+        grand::operer(self, Op::Add, x, y)
     }
 }
 impl Drop for Vm {

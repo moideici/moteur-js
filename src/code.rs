@@ -183,6 +183,10 @@ pub enum Op {
     Aiguille,
     /// Comme `Appel`, pour `eval(…)` écrit tel quel : l'eval d'origine y reçoit le `this` de l'appelant.
     EvalDirect,
+    /// a ← `ToNumeric(b)` (avant `x++`).
+    Numerique,
+    /// a ← b ± 1 (c : le pas), nombre ou `BigInt`.
+    Inc,
 }
 #[inline(always)]
 pub fn ins(op: Op, a: u16, b: u16, c: u16) -> u64 {
@@ -242,6 +246,8 @@ pub enum Constante {
     /// Textes d'un gabarit étiqueté, interprétés puis bruts.
     Gabarit(Vec<Option<String>>, Vec<String>),
     Reel(u64),
+    /// `BigInt`, en décimal.
+    Grand(String),
     Fonction(usize),
 }
 /// Programme : fonctions[0] est le script ; les caches désignent des noms de `noms`.

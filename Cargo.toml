@@ -21,6 +21,7 @@ oxc_span = "0.165"
 oxc_syntax = "0.165"
 oxc_str = "0.165"
 ryu-js = "1"
+num-bigint = "0.5"
 rustc-hash = "2"
 blake3 = "1"
 regress = { version = "0.12", features = ["utf16"] }

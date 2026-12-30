@@ -3,6 +3,7 @@
 use crate::objets::{self, symbole};
 use crate::tas::*;
 use crate::texte as tx;
+use crate::grand as gr;
 use crate::{dates as da, promesse as pr};
 use crate::vm::{rac, Res, Vm, CACHEE, ERREURS, SPECIALE};
 
@@ -44,7 +45,7 @@ pub struct Natif {
 impl Natif {
     /// Utilisable avec `new`.
     pub fn construit(&self) -> bool {
-        self.sur == Sur::Global && self.nom.as_bytes()[0].is_ascii_uppercase() && self.nom != "Symbol"
+        self.sur == Sur::Global && self.nom.as_bytes()[0].is_ascii_uppercase() && !matches!(self.nom, "Symbol" | "BigInt")
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -393,6 +394,9 @@ fn hacher(m: &mut Vm, v: V) -> (V, u32, bool) {
     if m.t.est_texte(v) {
         let p = m.t.plat(v);
         return (p, m.t.empreinte(p), false);
+    }
+    if m.t.est(v, k::BIG) {
+        return (v, gr::empreinte(&m.t, v), false);
     }
     if m.t.est(v, k::NUM) {
         let x = m.t.lire_reel(v);
@@ -847,7 +851,8 @@ fn string(m: &mut Vm, b: u32, n: u32, neuf: bool) -> Res {
     Ok(if neuf { objets::emballer(m, v) } else { v })
 }
 fn number(m: &mut Vm, b: u32, n: u32, neuf: bool) -> Res {
-    let x = if n == 0 { 0.0 } else { m.num(m.pl(b + 1))? };
+    let x = if n == 0 { ent(0) } else { m.primitif(m.pl(b + 1), 1)? };
+    let x = if m.t.est(x, k::BIG) { gr::en_reel(&gr::lire(&m.t, x)) } else { m.num(x)? };
     let v = m.t.nombre(x);
     Ok(if neuf { objets::emballer(m, v) } else { v })
 }
@@ -1049,6 +1054,8 @@ pub static NATIFS: &[Natif] = &[
     n(MA, "exp", m_exp), n(MA, "expm1", m_expm1), n(MA, "log", m_log), n(MA, "log2", m_log2), n(MA, "log10", m_log10), n(MA, "log1p", m_log1p), n(MA, "cbrt", m_cbrt),
     n(MA, "sign", m_sign), n(MA, "fround", m_fround), n(MA, "clz32", m_clz32), n(MA, "atan2", m_atan2), n(MA, "pow", m_pow), n(MA, "hypot", m_hypot), n(MA, "imul", m_imul),
     n(MA, "random", m_random),
+    n(Global, "BigInt", gr::ctor), n(Dans("BigInt"), "asIntN", gr::as_int_n), n(Dans("BigInt"), "asUintN", gr::as_uint_n),
+    n(Proto(rac::P_BIG), "toString", gr::en_texte), n(Proto(rac::P_BIG), "valueOf", gr::valeur),
     n(Dans("JSON"), "parse", tx::json_parse), n(Dans("JSON"), "stringify", tx::json_stringify),
     it(RE, "apply", Genre::ReflectAppel), it(RE, "construct", Genre::Construire), n(RE, "ownKeys", ob::own_keys), n(RE, "has", ob::r_has), n(RE, "get", ob::r_get),
     n(RE, "set", ob::r_set), n(RE, "defineProperty", ob::r_define), n(RE, "deleteProperty", ob::r_delete), n(RE, "getPrototypeOf", ob::get_proto),
@@ -1094,7 +1101,7 @@ pub fn installer(m: &mut Vm) {
         m.definir(f, m.rac[rac::A_PROTOTYPE], p, CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
         m.definir(p, m.rac[rac::A_CONSTRUCTOR], f, CACHEE);
     };
-    for (c, p) in [("Object", rac::P_OBJ), ("Array", rac::P_TAB), ("Map", rac::P_MAP), ("String", rac::P_TXT), ("Number", rac::P_NUM), ("Error", rac::P_ERR), ("Symbol", rac::P_SYM), ("Function", rac::P_FON), ("Boolean", rac::P_BOOL), ("Set", rac::P_SET), ("RegExp", rac::P_REGEX), ("Date", rac::P_DATE)] {
+    for (c, p) in [("Object", rac::P_OBJ), ("Array", rac::P_TAB), ("Map", rac::P_MAP), ("String", rac::P_TXT), ("Number", rac::P_NUM), ("Error", rac::P_ERR), ("Symbol", rac::P_SYM), ("Function", rac::P_FON), ("Boolean", rac::P_BOOL), ("Set", rac::P_SET), ("RegExp", rac::P_REGEX), ("Date", rac::P_DATE), ("BigInt", rac::P_BIG)] {
         let (f, p) = (m.lire_global(c), m.rac[p]);
         lier(m, f, p);
     }

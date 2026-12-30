@@ -1,13 +1,13 @@
 // Conformité au langage : node tests/test262.js <moteur-js> <dossier test262> [un fichier sur n] [filtre]
-// Laisse de côté ce que le moteur ne vise pas (BigInt, Intl, Temporal, modules, mémoire partagée).
+// Laisse de côté ce que le moteur ne vise pas (Intl, Temporal, modules, mémoire partagée).
 const fs = require('fs'), path = require('path'), { execFile } = require('child_process'), os = require('os');
 const [moteur, D, pas = '1', filtre = ''] = process.argv.slice(2);
-const HORS = /^(BigInt|Intl|Temporal|SharedArrayBuffer|Atomics|tail-call-optimization|decorators|resizable-arraybuffer|ShadowRealm|import-|dynamic-import|json-modules|source-phase|arraybuffer-transfer|immutable-arraybuffer|explicit-resource-management|iterator-sequencing|joint-iteration|Array.fromAsync|uint8array-base64|legacy-regexp|IsHTMLDDA|cross-realm|top-level-await|Math.sumPrecise|regexp-modifiers|regexp-duplicate|Error.isError|RegExp.escape|upsert|Float16Array|promise-try|iterator-helpers|caller|nonextensible-applies|await-dictionary|canonical-tz|export-star|hashbang|deferred|error-stack|import)/;
+const HORS = /^(Intl|Temporal|SharedArrayBuffer|Atomics|tail-call-optimization|decorators|resizable-arraybuffer|ShadowRealm|import-|dynamic-import|json-modules|source-phase|arraybuffer-transfer|immutable-arraybuffer|explicit-resource-management|iterator-sequencing|joint-iteration|Array.fromAsync|uint8array-base64|legacy-regexp|IsHTMLDDA|cross-realm|top-level-await|Math.sumPrecise|regexp-modifiers|regexp-duplicate|Error.isError|RegExp.escape|upsert|Float16Array|promise-try|iterator-helpers|caller|nonextensible-applies|await-dictionary|canonical-tz|export-star|hashbang|deferred|error-stack|import)/;
 const l = [];
 (function lister(d) { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) lister(p); else if (p.endsWith('.js') && !p.includes('_FIXTURE')) l.push(p); } })(path.join(D, 'test'));
-const choix = l.filter((p) => /test\/(language|built-ins)\//.test(p) && !/built-ins\/(Atomics|Temporal|BigInt|SharedArrayBuffer|ShadowRealm)|module-code|\/import\/|\/export\/|dynamic-import|import\.meta/.test(p) && p.includes(filtre)).sort().filter((_, i) => i % +pas === 0);
+const choix = l.filter((p) => /test\/(language|built-ins)\//.test(p) && !/built-ins\/(Atomics|Temporal|SharedArrayBuffer|ShadowRealm)|module-code|\/import\/|\/export\/|dynamic-import|import\.meta/.test(p) && p.includes(filtre)).sort().filter((_, i) => i % +pas === 0);
 const h = {}, inclus = (n) => h[n] ??= fs.readFileSync(path.join(D, 'harness', n), 'utf8');
-const HOTE = 'var $262 = { global: globalThis, gc() {}, evalScript: (0, eval), agent: {} };\n';
+const HOTE = 'var $262 = { global: globalThis, gc() {}, detachArrayBuffer: (b) => { b.transfer(); }, evalScript: (0, eval), agent: {} };\n';
 const T = fs.mkdtempSync(path.join(os.tmpdir(), 't262-'));
 const res = {}, rates = []; let i = 0, hors = 0;
 function un(k) {

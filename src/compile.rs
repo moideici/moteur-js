@@ -38,6 +38,17 @@ struct Final<'a> {
     ctx: u16,
     essais: u16,
 }
+/// Au-delà, les caches d'une fonction se partagent : un opérande n'en désigne que 65 536.
+const PARTAGE: usize = 1 << 15;
+/// Des instructions qui lisent, écrivent ou définissent ne partagent pas la même entrée.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Usage {
+    Lire,
+    Ecrire,
+    Definir,
+    /// Noms d'un littéral `{…}`, à la suite et jamais repris.
+    Litteral,
+}
 struct Boucle {
     etiquette: Option<String>,
     sorties: Vec<usize>,
@@ -62,6 +73,8 @@ struct Cadre<'a> {
     /// Registres tenus par une variable.
     locaux: Vec<bool>,
     constantes: FxHashMap<String, u32>,
+    /// Caches repris par nom et usage, dans une fonction qui en a trop.
+    partages: FxHashMap<(u32, Usage), u16>,
     gen: bool,
     asy: bool,
     fleche: bool,
@@ -298,7 +311,7 @@ fn affecte(e: &Expression) -> bool {
 }
 
 pub type ProgrammeRef<'a> = &'a Programme;
-pub const TYPES: [&str; 7] = ["undefined", "object", "boolean", "number", "string", "symbol", "function"];
+pub const TYPES: [&str; 8] = ["undefined", "object", "boolean", "number", "string", "symbol", "function", "bigint"];
 
 impl<'a> Comp<'a, '_> {
     // ---- cadre ----
@@ -306,7 +319,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), gen: false, asy: false, fleche: false, derive: false });
+        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -375,7 +388,7 @@ impl<'a> Comp<'a, '_> {
         c.f.consts.push(k);
         i
     }
-    fn cache(&mut self, nom: &str) -> E<u16> {
+    fn cache(&mut self, nom: &str, usage: Usage) -> E<u16> {
         let n = match self.noms.get(nom) {
             Some(&n) => n,
             None => {
@@ -385,9 +398,19 @@ impl<'a> Comp<'a, '_> {
                 n
             }
         };
-        let f = &mut self.h().f;
-        f.caches.push(n);
-        u16::try_from(f.caches.len() - 1).map_err(|_| "trop de propriétés".into())
+        let c = self.h();
+        let partage = c.f.caches.len() >= PARTAGE && usage != Usage::Litteral;
+        if partage {
+            if let Some(&i) = c.partages.get(&(n, usage)) {
+                return Ok(i);
+            }
+        }
+        let i = u16::try_from(c.f.caches.len()).map_err(|_| "trop de propriétés")?;
+        c.f.caches.push(n);
+        if partage {
+            c.partages.insert((n, usage), i);
+        }
+        Ok(i)
     }
     fn texte(&mut self, d: Option<Rg>, s: &str) -> Rg {
         let k = self.constante(Constante::Texte(s.into()));
@@ -1606,7 +1629,7 @@ impl<'a> Comp<'a, '_> {
                             };
                             match (nom, rang(p)) {
                                 (Some(n), _) => {
-                                    let c = s.cache(&n)?;
+                                    let c = s.cache(&n, Usage::Definir)?;
                                     s.emet(Op::Definir, 0, v, c);
                                 }
                                 (_, Some(l)) => {
@@ -1836,10 +1859,10 @@ impl<'a> Comp<'a, '_> {
                 let mut avant = r;
                 if !prefixe {
                     avant = self.reg();
-                    self.emet(Op::Num, avant, r, 0);
+                    self.emet(Op::Numerique, avant, r, 0);
                 }
                 let d = if let Lieu::Reg(r) = l { r } else { self.reg() };
-                self.emet(Op::AddI, d, if prefixe { r } else { avant }, n);
+                self.emet(Op::Inc, d, if prefixe { r } else { avant }, n);
                 self.affecter_nom(i, l, d);
                 Ok(if prefixe { d } else { avant })
             }
@@ -1849,9 +1872,9 @@ impl<'a> Comp<'a, '_> {
                 let v = self.reg();
                 self.lire_membre(v, o, &k)?;
                 let avant = self.reg();
-                self.emet(Op::Num, avant, v, 0);
+                self.emet(Op::Numerique, avant, v, 0);
                 let d = self.reg();
-                self.emet(Op::AddI, d, avant, n);
+                self.emet(Op::Inc, d, avant, n);
                 self.ecrire_membre(o, &k, d)?;
                 Ok(if prefixe { d } else { avant })
             }
@@ -1904,7 +1927,7 @@ impl<'a> Comp<'a, '_> {
     fn lire_membre(&mut self, d: Rg, o: Rg, k: &Cle) -> E {
         match k {
             Cle::Nom(n) => {
-                let c = self.cache(n)?;
+                let c = self.cache(n, Usage::Lire)?;
                 self.emet(if n == "length" { Op::Longueur } else { Op::Lire }, d, o, c);
             }
             Cle::Reg(k) => {
@@ -1919,7 +1942,7 @@ impl<'a> Comp<'a, '_> {
     fn ecrire_membre(&mut self, o: Rg, k: &Cle, v: Rg) -> E {
         match k {
             Cle::Nom(n) => {
-                let c = self.cache(n)?;
+                let c = self.cache(n, Usage::Ecrire)?;
                 self.emet(Op::Ecrire, o, v, c);
             }
             Cle::Super(k) => {
@@ -2144,6 +2167,12 @@ impl<'a> Comp<'a, '_> {
                 }
             }
             Expression::StringLiteral(s) => self.texte_js(d, &s.value),
+            Expression::BigIntLiteral(n) => {
+                let k = self.constante(Constante::Grand(n.value.to_string()));
+                let r = dest!();
+                self.emet32(Op::Const, r, k);
+                r
+            }
             Expression::BooleanLiteral(b) => self.imm(d, if b.value { VRAI } else { FAUX }),
             Expression::NullLiteral(_) => self.imm(d, NUL),
             Expression::Identifier(i) => {
@@ -2202,7 +2231,7 @@ impl<'a> Comp<'a, '_> {
             }
             Expression::ObjectExpression(o) => {
                 let sauve = self.h().libre;
-                if let Some(noms) = noms_simples(o).filter(|n| (1..=PLAGE_MAX).contains(&n.len()) && sauve < 900) {
+                if let Some(noms) = noms_simples(o).filter(|n| (1..=PLAGE_MAX).contains(&n.len()) && sauve < 900 && self.h().f.caches.len() < PARTAGE) {
                     for (p, n) in o.properties.iter().zip(&noms) {
                         let ObjectPropertyKind::ObjectProperty(p) = p else { unreachable!() };
                         let x = self.reg();
@@ -2210,7 +2239,7 @@ impl<'a> Comp<'a, '_> {
                     }
                     let mut c = 0;
                     for (i, n) in noms.iter().enumerate() {
-                        let x = self.cache(n)?;
+                        let x = self.cache(n, Usage::Litteral)?;
                         if i == 0 { c = x }
                     }
                     self.h().libre = sauve;
@@ -2250,7 +2279,7 @@ impl<'a> Comp<'a, '_> {
                                         continue;
                                     }
                                     let v = self.nommer(&p.value, &n, None)?;
-                                    let c = self.cache(&n)?;
+                                    let c = self.cache(&n, Usage::Definir)?;
                                     self.emet(Op::Definir, r, v, c);
                                 }
                                 None => {
