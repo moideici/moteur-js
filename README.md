@@ -23,7 +23,8 @@ moteur-js --torture a.js                      ramasse-miettes à presque chaque 
   le code natif n'a rien à protéger.
 
 ## Ce qui manque
-`BigInt`, `Intl`, WebAssembly, `SharedArrayBuffer`, `Atomics`, `Temporal`. test262 : 85,6 % sur un échantillon d'un test sur 12.
+`Intl`, WebAssembly, `SharedArrayBuffer`, `Atomics`, `Temporal`, les modules ; `super()` dans une fléchée.
+test262 (langage et bibliothèque, toute la suite hors ces sujets) : 34944/38376, soit 91,1 %.
 Une construction absente lève `non géré` ; l'hôte peut alors relancer la page avec un autre moteur.
 
 ## Sécurité
