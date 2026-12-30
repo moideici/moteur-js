@@ -108,7 +108,7 @@ pub fn joindre(m: &mut Vm, t: R, sep: &str) -> Result<String, ()> {
     Ok(o)
 }
 pub fn etaler(m: &mut Vm, o: R, x: V) -> Result<(), ()> {
-    if m.t.est(x, k::TAB) {
+    if m.simple(x) {
         let f = m.lire(x, m.rac[rac::S_ITER])?;
         if f == m.rac[rac::ITER_TAB] {
             for i in 0..m.t.l(x, 4) {

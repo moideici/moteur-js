@@ -502,7 +502,7 @@ ops! {$ m pc r b e i a bb c;
     }
     direct ecrire_el {
         let (o, x, v) = (g!(a), g!(bb), g!(c));
-        if !est_ent(x) || !est_ref(o) || l(b, o, 0) & (0xff | FIGE) != k::TAB as u32 { lent!(ecrire_el_lent) }
+        if !est_ent(x) || !est_ref(o) || l(b, o, 0) & (0xff | FIGE | PERCE) != k::TAB as u32 { lent!(ecrire_el_lent) }
         let (n, t) = (val_ent(x) as u32, l(b, o, 3));
         if t == 0 || n >= l(b, t, 1) || n > l(b, o, 4) || !sans_barriere(b, t, v) { lent!(ecrire_el_lent) }
         e_(b, t, 2 + n as usize, v);
@@ -512,7 +512,7 @@ ops! {$ m pc r b e i a bb c;
         let (o, x, v) = (g!(a), g!(bb), g!(c));
         if !est_ref(o) { lent!() }
         let m = &mut *m;
-        if est_ent(x) && val_ent(x) >= 0 && l(b, o, 0) & (0xff | FIGE) == k::TAB as u32 {
+        if est_ent(x) && val_ent(x) >= 0 && l(b, o, 0) & (0xff | FIGE | PERCE) == k::TAB as u32 {
             ou!(m.mettre_el_loin(o, val_ent(x) as u32, v));
             suite!()
         }
@@ -852,7 +852,7 @@ ops! {$ m pc r b e i a bb c;
     }
     direct iter_suite {
         let (t, n) = (g!(bb), g!(bb + 1));
-        if !est_ent(n) || !est(b, t, k::TAB) || val_ent(n) as u32 >= l(b, t, 4) { lent!() }
+        if !est_ent(n) || !est_ref(t) || l(b, t, 0) & (0xff | PERCE) != k::TAB as u32 || val_ent(n) as u32 >= l(b, t, 4) { lent!() }
         let (n, x) = (val_ent(n) as u32, l(b, t, 3));
         let v = if n < l(b, x, 1) { l(b, x, 2 + n as usize) } else { TROU };
         s!(a, if v == TROU { INDEF } else { v });

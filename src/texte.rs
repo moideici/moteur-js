@@ -1254,7 +1254,7 @@ fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
                         e.o.push(',');
                     }
                     e.o.push_str(&saut);
-                    let y = if x == v { m.el(v, i) } else { let c = m.txt_ent(i as i32); let c = m.t.atome(c); m.lire(v, c)? };
+                    let y = if x == v && m.simple(v) { m.el(v, i) } else { let c = m.txt_ent(i as i32); let c = m.t.atome(c); m.lire(v, c)? };
                     if !json(m, e, v, ent(i as i32), if y == TROU { INDEF } else { y })? {
                         e.o.push_str("null");
                     }

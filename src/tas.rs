@@ -95,6 +95,9 @@ pub const INEXT: u32 = 1 << 12;
 pub const GLOBAL: u32 = 1 << 13;
 /// Tableau qui est l'objet `arguments` d'une fonction.
 pub const ARGS: u32 = 1 << 15;
+/// Tableau dont certains éléments ont un accesseur ou des droits à part : ils sont dans la forme, leur
+/// case reste vide, et tout passe par le chemin général. (Le bit de `DICO`, qui ne sert qu'aux formes.)
+pub const PERCE: u32 = DICO;
 /// Tableau gelé.
 pub const FIGE: u32 = 1 << 14;
 

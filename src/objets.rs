@@ -44,6 +44,7 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
             l.push((m.t.atome(c), dr));
         }
     }
+    let perce = m.t.est(o, k::TAB) && m.t.l(o, 0) & PERCE != 0;
     if m.t.est_texte(o) || m.t.est(o, k::TAB) {
         l.push((m.rac[rac::A_LENGTH], CACHEE | FIXE));
     }
@@ -66,6 +67,24 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
         }
     }
     let f = m.t.l(o, 1);
+    let mut p = cles_de_forme(m, o);
+    p.retain(|&c| !m.prive(c));
+    p.sort_by_key(|&c| if m.t.sorte(c) == k::SYM { u64::MAX } else { m.indice(c).map_or(u64::MAX - 1, |i| i as u64) });
+    for c in p {
+        let d = m.chercher(f, c).unwrap() & !CASE;
+        if !l.iter().any(|x| x.0 == c) {
+            l.push((c, d));
+        }
+    }
+    if perce {
+        // Les indices d'abord, dans l'ordre, d'où qu'ils viennent (le tri est stable).
+        l.sort_by_key(|x| m.indice(x.0).map_or(u64::MAX, |i| i as u64));
+    }
+    l
+}
+/// Clés rangées dans la forme, dans l'ordre de leur ajout.
+pub fn cles_de_forme(m: &mut Vm, o: V) -> Vec<R> {
+    let f = m.t.l(o, 1);
     let mut p = vec![];
     if m.t.l(f, 0) & DICO != 0 {
         for i in 0..m.nombre(f) as usize {
@@ -79,15 +98,7 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
         }
         p.reverse();
     }
-    p.retain(|&c| !m.prive(c));
-    p.sort_by_key(|&c| if m.t.sorte(c) == k::SYM { u64::MAX } else { m.indice(c).map_or(u64::MAX - 1, |i| i as u64) });
-    for c in p {
-        let d = m.chercher(f, c).unwrap() & !CASE;
-        if !l.iter().any(|x| x.0 == c) {
-            l.push((c, d));
-        }
-    }
-    l
+    p
 }
 /// Piège d'un proxy : (cible, gestionnaire, fonction), sans fonction s'il n'est pas posé.
 fn piege(m: &mut Vm, o: R, nom: &'static str) -> Rs<(V, V, Option<V>)> {
@@ -218,11 +229,31 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
         _ => {}
     }
     match m.t.sorte(o) {
-        k::TAB if c == m.rac[rac::A_LENGTH] || m.indice(c).is_some() => {
+        k::TAB if c == m.rac[rac::A_LENGTH] => {
             if dr & ACCES != 0 {
-                return Err(m.erreur("TypeError: non géré : accesseur sur un élément de tableau"));
+                return Ok(false);
             }
             m.ecrire(o, c, v)?;
+        }
+        k::TAB if m.indice(c).is_some() => {
+            let i = m.indice(c).unwrap();
+            let f = m.t.l(o, 1);
+            if dr == 0 && m.case(f, c).is_none() {
+                m.ecrire(o, c, v)?;
+            } else {
+                // Accesseur ou droits à part : la propriété rejoint la forme.
+                if i >= m.t.l(o, 4) {
+                    if i > m.t.l(o, 4).saturating_add(1 << 22) {
+                        return Err(m.erreur("RangeError: non géré : tableau trop creux"));
+                    }
+                    m.mettre_el(o, i, TROU);
+                } else if m.el(o, i) != TROU {
+                    m.mettre_el(o, i, TROU);
+                }
+                let h = m.t.l(o, 0);
+                m.t.e(o, 0, h | PERCE);
+                m.redefinir(o, c, v, dr);
+            }
         }
         k::FON if c == m.rac[rac::A_PROTOTYPE] => m.t.ev(o, 6, v),
         _ => {
@@ -298,7 +329,7 @@ pub fn effacer(m: &mut Vm, o: V, x: V) -> Rs<bool> {
         if x == m.rac[rac::A_LENGTH] || (m.t.l(o, 0) & FIGE != 0 && m.a_propre(o, x)) {
             return Ok(false);
         }
-        if let Some(i) = m.indice(x) {
+        if let Some(i) = m.indice(x).filter(|_| m.t.l(o, 0) & PERCE == 0 || m.case(m.t.l(o, 1), x).is_none()) {
             if m.el(o, i) != TROU {
                 m.mettre_el(o, i, TROU);
             }
@@ -398,7 +429,7 @@ fn paire(m: &mut Vm, x: V, y: V) -> R {
     t
 }
 fn indice_de(m: &mut Vm, o: V, i: u32) -> Res {
-    if m.t.est(o, k::TAB) {
+    if m.simple(o) {
         let v = m.el(o, i);
         return Ok(if v == TROU { INDEF } else { v });
     }
@@ -416,7 +447,7 @@ pub fn iterer(m: &mut Vm, o: V) -> Rs<(V, V)> {
         return Err(m.erreur(&format!("TypeError: {s} is not iterable")));
     }
     let f = m.lire(o, m.rac[rac::S_ITER])?;
-    if f == m.rac[rac::ITER_TAB] && m.t.est(o, k::TAB) {
+    if f == m.rac[rac::ITER_TAB] && m.simple(o) {
         return Ok((o, ent(0)));
     }
     if m.t.est(o, k::MAP) && (f == m.rac[rac::ITER_MAP] || f == m.rac[rac::ITER_SET]) {
@@ -520,7 +551,7 @@ pub fn delegue_erreur(m: &mut Vm, o: V, n: V, e: V) -> Res {
 }
 /// Contenu d'un objet qui a `length` et des indices.
 pub fn en_tableau(m: &mut Vm, o: V) -> Res {
-    if m.t.est(o, k::TAB) {
+    if m.simple(o) {
         return Ok(o);
     }
     if !m.t.est_objet(o) {

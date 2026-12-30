@@ -1458,17 +1458,25 @@ impl Vm {
                 }
                 if cle == self.rac[rac::A_LENGTH] {
                     let x = self.num(v)?;
-                    let n = x as u32;
+                    let mut n = x as u32;
                     if n as f64 != x {
                         return Err(self.erreur("RangeError: Invalid array length"));
+                    }
+                    let voulu = n;
+                    if h & PERCE != 0 {
+                        n = self.raccourcir(o, n);
                     }
                     for i in n..self.t.l(o, 4).min(if self.t.l(o, 3) == 0 { 0 } else { self.t.l(self.t.l(o, 3), 1) }) {
                         self.t.e(self.t.l(o, 3), 2 + i as usize, TROU);
                     }
                     self.t.e(o, 4, n);
+                    if n != voulu {
+                        self.refus = true;
+                        return Err(self.erreur("TypeError: Cannot delete property of array"));
+                    }
                     return Ok(INDEF);
                 }
-                if let Some(i) = self.indice(cle) {
+                if let Some(i) = self.indice(cle).filter(|_| h & PERCE == 0 || self.case(self.t.l(o, 1), cle).is_none()) {
                     self.mettre_el_loin(o, i, v)?;
                     return Ok(INDEF);
                 }
@@ -1542,7 +1550,7 @@ impl Vm {
                 return Err(self.erreur(&format!("TypeError: Cannot add property {c}, object is not extensible")));
             }
             let f = self.t.l(recu, 1);
-            if self.t.est(recu, k::TAB) && self.indice(cle).is_some() {
+            if self.t.est(recu, k::TAB) && self.indice(cle).is_some() && (self.t.l(recu, 0) & PERCE == 0 || self.case(f, cle).is_none()) {
                 let i = self.indice(cle).unwrap();
                 self.mettre_el_loin(recu, i, v)?;
             } else if self.case(f, cle).is_some_and(|c| c & ACCES != 0) {
@@ -1561,6 +1569,23 @@ impl Vm {
             return Ok(INDEF);
         }
         r
+    }
+    /// Tableau dont les éléments sont tous ordinaires.
+    #[inline(always)]
+    pub fn simple(&self, o: V) -> bool {
+        self.t.est(o, k::TAB) && self.t.l(o, 0) & PERCE == 0
+    }
+    /// Longueur d'un tableau percé ramenée à `n` : un élément non configurable l'arrête juste après lui.
+    pub fn raccourcir(&mut self, o: R, mut n: u32) -> u32 {
+        let mut l: Vec<(u32, R)> = objets::cles_de_forme(self, o).into_iter().filter_map(|c| self.indice(c).map(|i| (i, c))).filter(|x| x.0 >= n).collect();
+        l.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (i, c) in l {
+            if !self.supprimer(o, c) {
+                n = i + 1;
+                break;
+            }
+        }
+        n
     }
     pub fn mettre_el_loin(&mut self, o: R, i: u32, v: V) -> Result<(), ()> {
         if i > self.t.l(o, 4).saturating_add(1 << 22) {
@@ -2033,7 +2058,7 @@ impl Vm {
         if nt != 0 && n.genre == Genre::Js && !n.construit() {
             return Err(self.erreur(&format!("TypeError: {} is not a constructor", n.nom)));
         }
-        if n.sur == natif::PT && !self.t.est(self.pl(bas + 1), k::TAB) {
+        if n.sur == natif::PT && !self.simple(self.pl(bas + 1)) {
             // Méthode de tableau sur autre chose : version écrite en JavaScript.
             let f = self.generique(n.nom)?;
             let c = self.pl(bas + 1);
@@ -2180,7 +2205,7 @@ impl Vm {
         if matches!(a, INDEF | NUL) {
             return Ok(0);
         }
-        let a = if self.t.est(a, k::TAB) { a } else { objets::en_tableau(self, a)? };
+        let a = objets::en_tableau(self, a)?;
         let m = self.t.l(a, 4);
         if (bas + m) as usize + 8 > PILE {
             return Err(self.erreur("RangeError: Maximum call stack size exceeded"));
@@ -2772,7 +2797,7 @@ impl Vm {
                 op @ (Op::EcrireEl | Op::DefinirEl) => {
                     decoder!(a, bb, c);
                     let (o, x, v) = (g!(a), g!(bb), g!(c));
-                    if est_ent(x) && val_ent(x) >= 0 && est_ref(o) && self.t.l(o, 0) & (0xff | FIGE) == k::TAB as u32 {
+                    if est_ent(x) && val_ent(x) >= 0 && est_ref(o) && self.t.l(o, 0) & (0xff | FIGE | PERCE) == k::TAB as u32 {
                         ou!(self.mettre_el_loin(o, val_ent(x) as u32, v));
                     } else {
                         if matches!(o, INDEF | NUL) {
@@ -2791,7 +2816,7 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (o, x) = (g!(bb), g!(c));
                     let x = ou!(self.cle(x));
-                    if self.t.est(o, k::TAB) && self.indice(x).is_some() {
+                    if self.simple(o) && self.indice(x).is_some() {
                         let i = self.indice(x).unwrap();
                         if self.el(o, i) != TROU {
                             self.t.e(self.t.l(o, 3), 2 + i as usize, TROU);
@@ -3263,7 +3288,7 @@ impl Vm {
                 Op::IterSuite => {
                     decoder!(a, bb, c);
                     let (l, n) = (g!(bb), g!(bb + 1));
-                    if est_ent(n) && self.t.est(l, k::TAB) {
+                    if est_ent(n) && self.simple(l) {
                         let n = val_ent(n);
                         if n as u32 >= self.t.l(l, 4) {
                             s!(bb + 2, INDEF);
