@@ -66,6 +66,7 @@ fn main() {
             f => {
                 let s = std::fs::read_to_string(f).unwrap_or_else(|e| echec(format!("{f} : {e}")));
                 let m = m.get_or_insert_with(Vm::new);
+                m.garder_textes = true;
                 if let Err(e) = m.executer(&s) {
                     echec(e)
                 }

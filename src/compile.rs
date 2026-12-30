@@ -789,6 +789,24 @@ impl<'a> Comp<'a, '_> {
         self.fonction(nom, f.scope_id.get().unwrap(), &f.params, &f.body.as_ref().ok_or("sans corps")?.statements, None, false, propre, f.span, (f.generator, f.r#async), d)
     }
 
+    /// Méthode : son texte commence à son nom (ou `async`, `*`, `get`), `static` non compris.
+    fn methode(&mut self, f: &'a Function<'a>, nom: &str, span: oxc_span::Span, statique: bool) -> E<Rg> {
+        let num = self.p.fonctions.len();
+        let r = self.fn_expr(f, nom, None)?;
+        let mut t = &self.src[span.start as usize..span.end as usize];
+        if statique {
+            t = &t["static".len().min(t.len())..];
+            loop {
+                t = t.trim_start();
+                let fin = if t.starts_with("//") { t.find('\n') } else if t.starts_with("/*") { t.find("*/").map(|i| i + 2) } else { None };
+                let Some(fin) = fin else { break };
+                t = &t[fin..];
+            }
+        }
+        self.p.fonctions[num].source = (span.end - t.len() as u32 + self.decalage, span.end + self.decalage);
+        Ok(r)
+    }
+
     // ---- instructions ----
     fn instr(&mut self, s: &'a Statement<'a>) -> E {
         let sauve = self.h().libre;
@@ -1495,7 +1513,11 @@ impl<'a> Comp<'a, '_> {
             Some(m) => {
                 self.extra = dr;
                 self.champs = champs && !derive;
-                self.fn_expr(&m.value, nom, Some(f))?
+                let num = self.p.fonctions.len();
+                let r = self.fn_expr(&m.value, nom, Some(f))?;
+                // Le texte du constructeur est celui de la classe entière.
+                self.p.fonctions[num].source = (c.span.start + self.decalage, c.span.end + self.decalage);
+                r
             }
             None => self.interne(nom, c.span, dr | if derive { F_RESTE } else { 0 }, |s| {
                 if derive {
@@ -1546,7 +1568,7 @@ impl<'a> Comp<'a, '_> {
                     let k = self.cle_membre(&m.key)?;
                     let n = nom_cle(&m.key).unwrap_or_default();
                     self.extra = F_METHODE;
-                    let v = self.fn_expr(&m.value, &n, None)?;
+                    let v = self.methode(&m.value, &n, m.span, m.r#static)?;
                     let op = match m.kind {
                         MethodDefinitionKind::Get => Op::DefGet,
                         MethodDefinitionKind::Set => Op::DefSet,
@@ -2207,7 +2229,7 @@ impl<'a> Comp<'a, '_> {
                         ObjectPropertyKind::MethodProperty(p) => {
                             let k = self.cle_membre(&p.key)?;
                             self.extra = F_METHODE;
-                            let v = self.fn_expr(&p.value, &nom_cle(&p.key).unwrap_or_default(), None)?;
+                            let v = self.methode(&p.value, &nom_cle(&p.key).unwrap_or_default(), p.span, false)?;
                             let op = match p.kind {
                                 ObjectMethodKind::Get => Op::DefGet,
                                 ObjectMethodKind::Set => Op::DefSet,

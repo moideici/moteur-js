@@ -164,6 +164,11 @@ pub struct Vm {
     /// Périme les caches qui passent par un prototype.
     epoque_proto: u32,
     pub sources: u32,
+    /// Vrai : garder le texte des scripts, que `Function.prototype.toString` rend. Faux pour les
+    /// bibliothèques internes, dont les fonctions s'affichent `[native code]`.
+    pub garder_textes: bool,
+    /// Textes gardés, avec leur position de départ (croissante).
+    textes: Vec<(u32, Box<str>)>,
     pub non_geres: Vec<String>,
     pub debut: std::time::Instant,
     /// Appels JavaScript lancés depuis Rust en cours : le ramassage attend leur fin.
@@ -259,7 +264,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -1736,9 +1741,9 @@ impl Vm {
                 self.t.e(ca, 2 + j * CACHE + 7, ent(0));
             }
             let nom = self.nom(&f.nom);
-            let r = self.t.neuf(k::CODE, 10);
+            let r = self.t.neuf(k::CODE, 11);
             let regs = f.registres as i32 | (f.params as i32) << 16 | (f.longueur.min(63) as i32) << 24;
-            for (j, v) in [ins, cs, ca, ent(regs), ent(f.drapeaux as i32), nom, 0, ent(4), ent(f.source.0 as i32)].into_iter().enumerate() {
+            for (j, v) in [ins, cs, ca, ent(regs), ent(f.drapeaux as i32), nom, 0, ent(4), ent(f.source.0 as i32), ent(f.source.1 as i32)].into_iter().enumerate() {
                 self.t.e(r, 1 + j, v);
             }
             codes[i] = r;
@@ -1757,17 +1762,30 @@ impl Vm {
         self.t.e(r, 7, origine);
         r
     }
-    /// Exécute un texte pendant qu'une fonction native tourne (`eval`, `Function`).
-    pub fn evaluer(&mut self, src: &str) -> Res {
+    /// Réserve les positions d'un nouveau texte.
+    fn placer(&mut self, src: &str) -> u32 {
         let d = self.sources;
         self.sources += src.len() as u32;
+        if self.garder_textes {
+            self.textes.push((d, src.into()));
+        }
+        d
+    }
+    /// Texte compris entre deux positions, s'il a été gardé.
+    pub fn texte_source(&self, debut: u32, fin: u32) -> Option<&str> {
+        let i = self.textes.partition_point(|t| t.0 <= debut).checked_sub(1)?;
+        let (d, t) = &self.textes[i];
+        t.get((debut - d) as usize..(fin - d) as usize)
+    }
+    /// Exécute un texte pendant qu'une fonction native tourne (`eval`, `Function`).
+    pub fn evaluer(&mut self, src: &str) -> Res {
+        let d = self.placer(src);
         let p = compile::compiler(src, self, d).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
         let f = self.installer(&p);
         self.appeler(f, INDEF, &[])
     }
     pub fn executer(&mut self, src: &str) -> Result<V, String> {
-        let d = self.sources;
-        self.sources += src.len() as u32;
+        let d = self.placer(src);
         let f = self.depot.as_ref().filter(|x| src.len() >= x.seuil).map(|x| x.chemin(src));
         let lu = f.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| depot::decoder(&b, self, d));
         let p = match lu {

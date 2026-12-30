@@ -1011,7 +1011,14 @@ pub fn fon_texte(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
     let n = m.lire(f, m.rac[rac::A_NAME])?;
     let n = m.rust(n);
     let c = m.t.l(f, 3);
-    let classe = m.t.est(f, k::FON) && est_ref(c) && val_ent(m.t.l(c, 5)) as u32 & F_CLASSE != 0;
+    let code = m.t.est(f, k::FON) && est_ref(c);
+    let classe = code && val_ent(m.t.l(c, 5)) as u32 & F_CLASSE != 0;
+    if code {
+        if let Some(t) = m.texte_source(val_ent(m.t.l(c, 9)) as u32, val_ent(m.t.l(c, 10)) as u32) {
+            let t = t.to_string();
+            return Ok(m.t.texte(&t));
+        }
+    }
     Ok(m.t.texte(&if classe { format!("class {n} {{ }}") } else { format!("function {n}() {{ [native code] }}") }))
 }
 pub fn pile_ici(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {

@@ -262,7 +262,8 @@ impl Tas {
             k::VALS => (2, 2 + self.l(r, 1) as usize),
             k::CORDE => (2, 4),
             k::SYM => (2, 3),
-            k::FORME | k::CODE => (1, 10),
+            k::FORME => (1, 10),
+            k::CODE => (1, 11),
             _ => (0, 0),
         }
     }
