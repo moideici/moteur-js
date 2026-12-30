@@ -212,6 +212,8 @@ pub struct Vm {
     pub tete_taches: u32,
     /// Un script a demandé la date : son résultat ne vaut que pour maintenant.
     pub horloge: bool,
+    /// Faux pour un fil qui ne doit pas s'endormir (`Atomics.wait` du fil d'une page).
+    pub peut_attendre: bool,
     /// Où garder le code compilé des gros scripts.
     pub depot: Option<depot::Depot>,
     /// Instructions exécutées, par sorte (option `compter`).
@@ -273,7 +275,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -357,6 +359,10 @@ impl Vm {
         m.rac[rac::SENT] = m.objet();
         natif::installer(&mut m);
         m
+    }
+    /// Objet `$262`, que la suite de conformité attend de son hôte.
+    pub fn global_test262(&mut self) {
+        let _ = self.executer("var $262 = { global: globalThis, gc() {}, detachArrayBuffer: (b) => { b.transfer(); }, evalScript: (0, eval), agent: {} };");
     }
     /// Après lecture d'une image : tables Rust déduites du tas.
     pub fn rebrancher(&mut self, noms: Vec<String>) {
@@ -1832,7 +1838,7 @@ impl Vm {
                         self.definir(x, c, y, CACHEE);
                         x
                     }
-                    Constante::Reel(b) => self.t.reel(f64::from_bits(*b)),
+                    Constante::Reel(b) => self.t.nombre(f64::from_bits(*b)),
                     Constante::Grand(s) => grand::neuf(self, &grand::analyser(s).unwrap_or_default()).unwrap_or(INDEF),
                     Constante::Fonction(n) => codes[*n],
                 };

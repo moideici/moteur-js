@@ -200,7 +200,8 @@ fn saute(op: Op) -> bool {
 }
 fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, longues: &[u32], trop: &mut Vec<u32>) -> E<Programme> {
     let al = arene(src.len());
-    let r = oxc_parser::Parser::new(&al, src, SourceType::default().with_script(true)).parse();
+    let opt = oxc_parser::ParseOptions { parse_regular_expression: true, ..Default::default() };
+    let r = oxc_parser::Parser::new(&al, src, SourceType::default().with_script(true)).with_options(opt).parse();
     if let Some(e) = r.diagnostics.first() {
         return Err(format!("SyntaxError: {e}"));
     }
@@ -2343,7 +2344,7 @@ impl<'a> Comp<'a, '_> {
             Expression::ParenthesizedExpression(p) => return self.val(&p.expression, d),
             Expression::NumericLiteral(n) => {
                 let v = n.value;
-                if v.fract() == 0.0 && v.abs() < 1e9 && tient(v as i64) && (v != 0.0 || v.is_sign_positive()) {
+                if v.fract() == 0.0 && v.abs() < 2e9 && tient(v as i64) && (v != 0.0 || v.is_sign_positive()) {
                     self.imm(d, ent(v as i32))
                 } else {
                     let k = self.constante(Constante::Reel(v.to_bits()));
@@ -2552,7 +2553,7 @@ impl<'a> Comp<'a, '_> {
                     }
                     UnaryOperator::UnaryNegation => {
                         if let Expression::NumericLiteral(n) = &u.argument {
-                            if n.value.fract() == 0.0 && n.value != 0.0 && n.value < 1e9 {
+                            if n.value.fract() == 0.0 && n.value != 0.0 && n.value < 2e9 && tient(-(n.value as i64)) {
                                 return Ok(self.imm(d, ent(-n.value as i32)));
                             }
                         }

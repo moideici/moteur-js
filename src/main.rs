@@ -7,6 +7,8 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut m: Option<Vm> = None;
     let mut i = 0;
+    // Options qui valent pour le fichier suivant.
+    let mut strict = false;
     let echec = |e: String| -> ! {
         println!("ERR {e}");
         std::process::exit(1)
@@ -44,6 +46,10 @@ fn main() {
                 m.t.jeune = x.split_once('=').and_then(|x| x.1.parse().ok()).unwrap_or(8);
                 m.t.limite = 0;
             }
+            // Hôte de test262 : `$262`.
+            "--test262" => m.get_or_insert_with(Vm::new).global_test262(),
+            "--strict" => strict = true,
+            "--sans-attente" => m.get_or_insert_with(Vm::new).peut_attendre = false,
             "--memoire" => {
                 let m = m.as_mut().unwrap();
                 let (mi, ma) = (m.t.mineurs, m.t.majeurs);
@@ -64,7 +70,10 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
             f => {
-                let s = std::fs::read_to_string(f).unwrap_or_else(|e| echec(format!("{f} : {e}")));
+                let mut s = std::fs::read_to_string(f).unwrap_or_else(|e| echec(format!("{f} : {e}")));
+                if std::mem::take(&mut strict) {
+                    s.insert_str(0, "\"use strict\";\n");
+                }
                 let m = m.get_or_insert_with(Vm::new);
                 m.garder_textes = true;
                 if let Err(e) = m.executer(&s) {

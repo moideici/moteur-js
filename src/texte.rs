@@ -707,6 +707,12 @@ fn compilee(m: &mut Vm, c: R) -> Rs<Rc<regress::Regex>> {
                 let e = format!("SyntaxError: Invalid flags supplied to RegExp constructor '{d}'");
                 return Err(m.erreur(&e));
             }
+            // La grammaire de la norme est plus stricte que ce que `regress` accepte.
+            let al = oxc_allocator::Allocator::default();
+            if let Err(e) = oxc_regular_expression::LiteralParser::new(&al, s, Some(d), Default::default()).parse() {
+                let e = format!("SyntaxError: Invalid regular expression: /{s}/{d}: {e}");
+                return Err(m.erreur(&e));
+            }
             let f = regress::Flags::new(d.chars().filter(|c| "imsuv".contains(*c)).map(|c| c as u32));
             let r = match regress::Regex::with_flags(s, f) {
                 Ok(r) => r,

@@ -1,39 +1,73 @@
 // Conformité au langage : node tests/test262.js <moteur-js> <dossier test262> [un fichier sur n] [filtre]
-// Laisse de côté ce que le moteur ne vise pas (Intl, Temporal, modules, mémoire partagée).
+// Rien n'est exclu : language, built-ins, annexB, intl402 et staging, scripts et modules. Chaque test est
+// lancé dans tous les modes qu'il demande (strict et non strict) et ne compte que s'ils réussissent tous.
+// RATES=<fichier> : liste des échecs ; DETAIL=1 : score par dossier.
 const fs = require('fs'), path = require('path'), { execFile } = require('child_process'), os = require('os');
 const [moteur, D, pas = '1', filtre = ''] = process.argv.slice(2);
-const HORS = /^(Intl|Temporal|SharedArrayBuffer|Atomics|tail-call-optimization|decorators|resizable-arraybuffer|ShadowRealm|import-|dynamic-import|json-modules|source-phase|arraybuffer-transfer|immutable-arraybuffer|explicit-resource-management|iterator-sequencing|joint-iteration|Array.fromAsync|uint8array-base64|legacy-regexp|IsHTMLDDA|cross-realm|top-level-await|Math.sumPrecise|regexp-modifiers|regexp-duplicate|Error.isError|RegExp.escape|upsert|Float16Array|promise-try|iterator-helpers|caller|nonextensible-applies|await-dictionary|canonical-tz|export-star|hashbang|deferred|error-stack|import)/;
+const DOSSIERS = ['language', 'built-ins', 'annexB', 'intl402', 'staging'];
 const l = [];
 (function lister(d) { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) lister(p); else if (p.endsWith('.js') && !p.includes('_FIXTURE')) l.push(p); } })(path.join(D, 'test'));
-const choix = l.filter((p) => /test\/(language|built-ins)\//.test(p) && !/built-ins\/(Atomics|Temporal|SharedArrayBuffer|ShadowRealm)|module-code|\/import\/|\/export\/|dynamic-import|import\.meta/.test(p) && p.includes(filtre)).sort().filter((_, i) => i % +pas === 0);
-const h = {}, inclus = (n) => h[n] ??= fs.readFileSync(path.join(D, 'harness', n), 'utf8');
-const HOTE = 'var $262 = { global: globalThis, gc() {}, detachArrayBuffer: (b) => { b.transfer(); }, evalScript: (0, eval), agent: {} };\n';
+const rel = (p) => path.relative(path.join(D, 'test'), p);
+const choix = l.filter((p) => DOSSIERS.includes(rel(p).split(path.sep)[0]) && p.includes(filtre)).sort().filter((_, i) => i % +pas === 0);
 const T = fs.mkdtempSync(path.join(os.tmpdir(), 't262-'));
-const res = {}, rates = []; let i = 0, hors = 0;
-function un(k) {
-  if (i >= choix.length) return Promise.resolve();
-  const p = choix[i++], s = fs.readFileSync(p, 'utf8'), m = (/\/\*---([\s\S]*?)---\*\//.exec(s) || [, ''])[1];
-  const liste = (n) => { const x = new RegExp('^' + n + ':\\s*\\[(.*?)\\]', 'ms').exec(m); if (x) return x[1].split(',').map((x) => x.trim()).filter(Boolean); const y = new RegExp('^' + n + ':\\s*\\n((?:\\s+- .*\\n?)+)', 'm').exec(m); return y ? y[1].split('\n').map((x) => x.replace(/^\s+- /, '').trim()).filter(Boolean) : []; };
-  const drapeaux = liste('flags');
-  if (liste('features').some((f) => HORS.test(f)) || drapeaux.includes('module') || drapeaux.includes('CanBlockIsFalse')) { hors++; return un(k); }
-  const neg = /negative:\s*\n\s+phase: (\w+)\s*\n\s+type: (\w+)/.exec(m) || /negative:/.exec(m) && [, 'x', (/type: (\w+)/.exec(m) || [])[1]];
-  const asy = drapeaux.includes('async');
-  let code = drapeaux.includes('raw') ? s : (drapeaux.includes('onlyStrict') ? '"use strict";\n' : '') + HOTE + ['assert.js', 'sta.js', ...(asy ? ['doneprintHandle.js'] : []), ...liste('includes')].map(inclus).join('\n') + '\n' + s;
-  const f = path.join(T, k + '.js');
-  fs.writeFileSync(f, code);
-  return new Promise((ok) => execFile(moteur, [f], { timeout: 10000, maxBuffer: 1 << 24 }, (e, out, err) => {
-    const erreur = /^ERR (.*)/m.exec(out);
-    let bon = neg ? !!erreur && (erreur[1].includes(neg[2]) || /^non géré/.test(erreur[1])) : !e && (!asy || /Test262:AsyncTestComplete/.test(out));
-    const d = path.relative(path.join(D, 'test'), p).split('/').slice(0, 3).join('/').replace(/\/[^/]*\.js$/, '');
+const prets = new Map();
+// Fichiers du banc (assert.js…), un par liste d'inclusions.
+function banc(noms) {
+  const cle = noms.join(' ');
+  let f = prets.get(cle);
+  if (!f) {
+    f = path.join(T, `h${prets.size}.js`);
+    fs.writeFileSync(f, noms.map((n) => fs.readFileSync(path.join(D, 'harness', n), 'utf8')).join('\n'));
+    prets.set(cle, f);
+  }
+  return f;
+}
+const res = {}, rates = [];
+let i = 0;
+const DELAI = +(process.env.DELAI || 10000);
+function lancer(args) {
+  // Si la mémoire manque, que le noyau tue le test qui s'emballe et non le lanceur.
+  return new Promise((ok) => execFile('choom', ['-n', '1000', '--', moteur, ...args], { timeout: DELAI, maxBuffer: 1 << 24 }, (e, out, err) => ok([e, out, err])));
+}
+async function un(k) {
+  while (i < choix.length) {
+    const p = choix[i++], s = fs.readFileSync(p, 'utf8'), m = (/\/\*---([\s\S]*?)---\*\//.exec(s) || [, ''])[1];
+    const liste = (n) => { const x = new RegExp('^\\s*' + n + ':\\s*\\[([^\\]]*)\\]', 'm').exec(m); if (x) return x[1].split(',').map((x) => x.trim()).filter(Boolean); const y = new RegExp('^' + n + ':\\s*\\r?\\n((?:\\s+- .*\\r?\\n?)+)', 'm').exec(m); return y ? y[1].split('\n').map((x) => x.replace(/^\s+- /, '').trim()).filter(Boolean) : []; };
+    const drapeaux = liste('flags');
+    const neg = /negative:\s*\n\s+phase:\s*(\w+)\s*\n\s+type:\s*(\w+)/.exec(m) || /negative:/.exec(m) && [, 'x', (/type:\s*(\w+)/.exec(m) || [])[1]];
+    const asy = drapeaux.includes('async'), raw = drapeaux.includes('raw'), module = drapeaux.includes('module');
+    const modes = raw ? ['brut'] : module ? ['module'] : drapeaux.includes('onlyStrict') ? ['strict'] : drapeaux.includes('noStrict') ? ['laxe'] : ['laxe', 'strict'];
+    let faute = null;
+    for (const mode of modes) {
+      const args = ['--test262'];
+      if (drapeaux.includes('CanBlockIsFalse')) args.push('--sans-attente');
+      if (!raw) args.push(banc(['assert.js', 'sta.js', ...(asy ? ['doneprintHandle.js'] : []), ...liste('includes')]));
+      if (mode === 'strict') args.push('--strict');
+      if (mode === 'module') args.push('--module');
+      args.push(p);
+      const [e, out, err] = await lancer(args);
+      const erreur = /^ERR (.*)/m.exec(out);
+      const bon = neg ? !!erreur && erreur[1].includes(neg[2]) : !e && (!asy || /Test262:AsyncTestComplete/.test(out));
+      if (!bon) {
+        faute = `[${mode}] ` + (e && e.killed ? 'TROP LONG' : /panicked|signal|overflow/.test(err) || e && e.signal ? 'PLANTAGE ' + err.split('\n').slice(1, 3).join(' ') : (erreur || [, neg ? 'pas d’erreur' : out.trim().split('\n').pop()])[1]).slice(0, 200);
+        break;
+      }
+    }
+    const d = rel(p).split('/').slice(0, 3).join('/').replace(/\/[^/]*\.js$/, '');
     const r = res[d] ??= [0, 0]; r[1]++;
-    if (bon) r[0]++; else rates.push(path.relative(path.join(D, 'test'), p) + '\t' + (e && e.killed ? 'TROP LONG' : /panicked|signal/.test(err) || e && e.signal ? 'PLANTAGE ' + err.split('\n').slice(1, 3).join(' ') : (erreur || [, neg ? 'pas d’erreur' : out.trim().split('\n').pop()])[1]).slice(0, 160));
-    ok(un(k));
-  }));
+    if (!faute) r[0]++; else rates.push(rel(p) + '\t' + faute);
+  }
 }
 Promise.all(Array.from({ length: Math.max(1, os.cpus().length - 1) }, (_, k) => un(k))).then(() => {
   let a = 0, b = 0;
-  for (const d of Object.keys(res).sort()) { a += res[d][0]; b += res[d][1]; if (process.env.DETAIL && res[d][0] < res[d][1]) console.log(d.padEnd(50), res[d].join('/')); }
+  const parts = {};
+  for (const d of Object.keys(res).sort()) {
+    a += res[d][0]; b += res[d][1];
+    const g = parts[d.split('/')[0]] ??= [0, 0]; g[0] += res[d][0]; g[1] += res[d][1];
+    if (process.env.DETAIL && res[d][0] < res[d][1]) console.log(d.padEnd(50), res[d].join('/'));
+  }
   if (process.env.RATES) fs.writeFileSync(process.env.RATES, rates.sort().join('\n') + '\n');
-  console.log(`${a}/${b} (${(a / b * 100).toFixed(1)} %), ${hors} hors sujet`);
+  console.log(Object.entries(parts).map(([n, [x, y]]) => `${n} ${x}/${y}`).join(', '));
+  console.log(`${a}/${b} (${(a / b * 100).toFixed(2)} %), ${b - a} échecs, rien d’exclu`);
   fs.rmSync(T, { recursive: true });
 });
