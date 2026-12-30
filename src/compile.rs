@@ -1733,7 +1733,10 @@ impl<'a> Comp<'a, '_> {
                         continue;
                     }
                     let k = self.cle_membre(&m.key)?;
-                    let n = nom_cle(&m.key).unwrap_or_default();
+                    let mut n = nom_cle(&m.key).unwrap_or_default();
+                    if !n.is_empty() && m.kind != MethodDefinitionKind::Method {
+                        n = format!("{} {n}", if m.kind == MethodDefinitionKind::Get { "get" } else { "set" });
+                    }
                     self.extra = F_METHODE;
                     let v = self.methode(&m.value, &n, m.span, m.r#static)?;
                     let op = match m.kind {
@@ -2448,7 +2451,11 @@ impl<'a> Comp<'a, '_> {
                         ObjectPropertyKind::MethodProperty(p) => {
                             let k = self.cle_membre(&p.key)?;
                             self.extra = F_METHODE;
-                            let v = self.methode(&p.value, &nom_cle(&p.key).unwrap_or_default(), p.span, false)?;
+                            let mut n = nom_cle(&p.key).unwrap_or_default();
+                            if !n.is_empty() && p.kind != ObjectMethodKind::Method {
+                                n = format!("{} {n}", if p.kind == ObjectMethodKind::Get { "get" } else { "set" });
+                            }
+                            let v = self.methode(&p.value, &n, p.span, false)?;
                             let op = match p.kind {
                                 ObjectMethodKind::Get => Op::DefGet,
                                 ObjectMethodKind::Set => Op::DefSet,

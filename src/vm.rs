@@ -3,6 +3,7 @@
 use crate::code::*;
 use crate::compile::{self, Globales, TYPES};
 use crate::grand;
+use crate::vues;
 use crate::{depot, objets};
 use crate::natif::{self, Genre};
 use crate::tas::*;
@@ -362,7 +363,11 @@ impl Vm {
     }
     /// Objet `$262`, que la suite de conformité attend de son hôte.
     pub fn global_test262(&mut self) {
-        let _ = self.executer("var $262 = { global: globalThis, gc() {}, detachArrayBuffer: (b) => { b.transfer(); }, evalScript: (0, eval), agent: {} };");
+        let _ = self.executer("var $262 = { global: globalThis, gc() {}, evalScript: (0, eval), agent: {} };");
+        let f = self.fonction_native(natif::numero("tamponDetacher"));
+        let o = self.lire_global("$262");
+        let n = self.nom("detachArrayBuffer");
+        self.definir(o, n, f, 0);
     }
     /// Après lecture d'une image : tables Rust déduites du tas.
     pub fn rebrancher(&mut self, noms: Vec<String>) {
@@ -863,6 +868,11 @@ impl Vm {
     }
     /// Faux si la propriété ne peut pas partir.
     pub fn supprimer(&mut self, o: R, cle: R) -> bool {
+        if self.t.sorte(o) == k::VUE && self.t.l(o, 6) != vues::DATAVIEW {
+            if let Some(n) = vues::numerique(self, cle) {
+                return vues::rang(self, o, n).is_none();
+            }
+        }
         if self.t.l(o, 0) & GLOBAL != 0 && self.t.sorte(cle) != k::SYM {
             let n = self.rust(cle);
             if let Some(&i) = self.index.get(&n) {
@@ -1247,10 +1257,20 @@ impl Vm {
     pub fn trouver_propre(&mut self, x: R, cle: R) -> Option<Trouve> {
         let h = self.t.l(x, 0);
         if h as u8 != k::OBJ {
+            // Une clé numérique d'un tableau typé ne se cherche jamais sur les prototypes.
+            if h as u8 == k::VUE && self.t.l(x, 6) != vues::DATAVIEW {
+                if let Some(n) = vues::numerique(self, cle) {
+                    return Some(Trouve::Valeur(vues::lire_el(self, x, n)));
+                }
+            }
             if h as u8 == k::PROXY && !self.prive(cle) {
                 return Some(Trouve::Proxy(x));
             }
             if let Some(v) = self.speciale(x, cle) {
+                return Some(Trouve::Valeur(v));
+            }
+        } else if h & EMBALLE != 0 && self.indice(cle).is_some() {
+            if let Some(v) = self.caractere_emballe(x, cle) {
                 return Some(Trouve::Valeur(v));
             }
         } else if h & GLOBAL != 0 && self.t.sorte(cle) != k::SYM {
@@ -1388,8 +1408,19 @@ impl Vm {
         self.t.atome(r)
     }
     /// Propriétés qui ne sont pas dans la forme : longueur et éléments d'un tableau, champs d'une fonction.
+    fn caractere_emballe(&mut self, o: R, cle: R) -> Option<V> {
+        let i = self.indice(cle)?;
+        let s = self.propre(o, self.rac[rac::S_INTERNE])?;
+        (self.t.est_texte(s) && i < self.t.l(s, 1)).then(|| self.caractere(s, i))
+    }
     pub fn speciale(&mut self, o: R, cle: R) -> Option<V> {
         match self.t.sorte(o) {
+            k::OBJ if self.t.l(o, 0) & EMBALLE != 0 => self.caractere_emballe(o, cle),
+            k::VUE if self.t.l(o, 6) != vues::DATAVIEW => {
+                let n = vues::numerique(self, cle)?;
+                let i = vues::rang(self, o, n)?;
+                Some(vues::element(self, o, i))
+            }
             k::TAB => {
                 if cle == self.rac[rac::A_LENGTH] {
                     return Some(self.t.nombre(self.t.l(o, 4) as f64));
@@ -1485,7 +1516,7 @@ impl Vm {
         Ok(())
     }
     /// Écriture ; `MARQUE` si `acces` doit être appelé pour la faire.
-    pub fn ecrire_(&mut self, o: V, cle: R, v: V, recu: V) -> Res {
+    pub fn ecrire_(&mut self, o: V, cle: R, v: V, mut recu: V) -> Res {
         self.refus = false;
         if !self.t.est_objet(o) {
             if matches!(o, INDEF | NUL | TROU) {
@@ -1525,7 +1556,31 @@ impl Vm {
                     return Ok(INDEF);
                 }
             }
-            k::FON if cle == self.rac[rac::A_PROTOTYPE] => {
+            k::VUE if self.t.l(o, 6) != vues::DATAVIEW => {
+                if let Some(x) = vues::numerique(self, cle) {
+                    if recu == o {
+                        if vues::immuable(self, o) {
+                            return Err(self.lecture_seule(cle));
+                        }
+                        vues::ecrire_el(self, o, x, v)?;
+                        return Ok(INDEF);
+                    }
+                    if vues::immuable(self, o) {
+                        return Err(self.lecture_seule(cle));
+                    }
+                    if vues::rang(self, o, x).is_none() {
+                        return Ok(INDEF);
+                    }
+                    // L'élément est à la vue : rien n'est à chercher sur ses prototypes.
+                    return objets::poser_sur(self, recu, cle, v);
+                }
+            }
+            k::FON if cle == self.rac[rac::A_PROTOTYPE] && self.speciale(o, cle).is_some() => {
+                // Celui d'une classe ou d'une fonction de base ne se remplace pas.
+                let code = self.t.l(o, 3);
+                if self.case(self.t.l(o, 1), cle).is_some_and(|c| c & LECTURE != 0) || (est_ref(code) && val_ent(self.t.l(code, 5)) as u32 & F_CLASSE != 0) {
+                    return Err(self.lecture_seule(cle));
+                }
                 self.t.ev(o, 6, v);
                 return Ok(INDEF);
             }
@@ -1534,7 +1589,7 @@ impl Vm {
                 let (c, g) = self.proxy(o)?;
                 let f = self.lire(g, self.rac[rac::A_SET])?;
                 if f == INDEF {
-                    return self.ecrire_(c, cle, v, if recu == o { c } else { recu });
+                    return self.ecrire_(c, cle, v, recu);
                 }
                 self.acces = (f, g, [c, cle, v, recu], 4);
                 return Ok(MARQUE);
@@ -1557,6 +1612,18 @@ impl Vm {
             let f = self.t.l(x, 1);
             if self.t.sorte(x) == k::PROXY && x != o {
                 return self.ecrire_(x, cle, v, recu);
+            }
+            // Un tableau typé parmi les prototypes : ses éléments priment, et rien n'est au-delà.
+            if x != o && self.t.sorte(x) == k::VUE && self.t.l(x, 6) != vues::DATAVIEW {
+                if let Some(n) = vues::numerique(self, cle) {
+                    if vues::immuable(self, x) {
+                        return Err(self.lecture_seule(cle));
+                    }
+                    if vues::rang(self, x, n).is_none() {
+                        return Ok(INDEF);
+                    }
+                    break;
+                }
             }
             if let Some(c) = self.case(f, cle) {
                 if c & ACCES != 0 {
@@ -1584,9 +1651,17 @@ impl Vm {
         if self.manquer(cle) {
             return Err(self.prive_absent());
         }
-        let mut recu = recu;
+        // Un proxy receveur dont rien n'intercepte la définition vaut sa cible.
         while self.t.est(recu, k::PROXY) && !self.prive(cle) {
-            recu = self.t.l(recu, 3);
+            let (c, g) = self.proxy(recu)?;
+            let (a, b) = (self.nom("getOwnPropertyDescriptor"), self.nom("defineProperty"));
+            if !matches!(self.trouver(g, a), Trouve::Absent) || !matches!(self.trouver(g, b), Trouve::Absent) {
+                return objets::poser_sur(self, recu, cle, v);
+            }
+            recu = c;
+        }
+        if self.t.est(recu, k::VUE) && vues::numerique(self, cle).is_some() {
+            return objets::poser_sur(self, recu, cle, v);
         }
         if self.t.est_objet(recu) {
             if self.t.l(recu, 0) & INEXT != 0 {
@@ -1669,6 +1744,9 @@ impl Vm {
         self.erreur(&format!("TypeError: Cannot assign to read only property '{c}' of object"))
     }
     pub fn lire_el(&mut self, o: V, c: V) -> Res {
+        if est_ent(c) && self.t.est(o, k::VUE) && self.t.l(o, 6) != vues::DATAVIEW {
+            return Ok(vues::lire_el(self, o, val_ent(c) as f64));
+        }
         if est_ent(c) && self.t.est_texte(o) {
             return Ok(self.caractere(o, val_ent(c) as u32));
         }
@@ -1703,7 +1781,7 @@ impl Vm {
         let cle = self.t.l(ca, m);
         let v = self.lire_(o, cle)?;
         // Mémoriser seulement ce qui se retrouve par la forme.
-        if self.t.est_objet(o) && self.t.sorte(o) != k::PROXY && self.t.l(o, 0) & GLOBAL == 0 && !(self.t.sorte(o) != k::OBJ && self.speciale(o, cle).is_some()) {
+        if self.t.est_objet(o) && self.t.sorte(o) != k::PROXY && self.t.l(o, 0) & GLOBAL == 0 && !(self.t.sorte(o) == k::OBJ && self.t.l(o, 0) & EMBALLE != 0 && self.indice(cle).is_some()) && !(self.t.sorte(o) == k::VUE && vues::numerique(self, cle).is_some()) && !(self.t.sorte(o) != k::OBJ && self.speciale(o, cle).is_some()) {
             let f0 = self.t.l(o, 1);
             let (mut x, mut f) = (o, f0);
             loop {
@@ -3533,6 +3611,12 @@ impl Vm {
                     }
                     if self.propre(f, self.rac[rac::A_NAME]).is_none() && self.t.l(self.t.l(self.t.l(f, 3), 6), 1) == 0 {
                         let n = if self.prive(x) { self.t.l(x, 2) } else if self.t.sorte(x) == k::SYM { let d = self.t.l(x, 2); if d == INDEF { self.rac[rac::T_VIDE] } else { let s = self.rust(d); self.t.texte(&format!("[{s}]")) } } else { x };
+                        let n = if op == Op::DefMethode {
+                            n
+                        } else {
+                            let s = format!("{} {}", if op == Op::DefGet { "get" } else { "set" }, self.rust(n));
+                            self.t.texte(&s)
+                        };
                         self.definir(f, self.rac[rac::A_NAME], n, CACHEE | LECTURE);
                     }
                     if op == Op::DefMethode {

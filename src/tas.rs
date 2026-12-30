@@ -54,32 +54,34 @@ pub mod k {
     pub const FON: u8 = 3;
     /// [forme, débordement, table, vivants, utilisés, époque]
     pub const MAP: u8 = 4;
+    /// [forme, débordement, VALS du tampon, décalage, longueur, genre] : tableau typé ou `DataView`.
+    pub const VUE: u8 = 5;
     /// [forme, débordement, cible, gestionnaire] ; la forme est commune et ne sert à aucun cache.
-    pub const PROXY: u8 = 5;
+    pub const PROXY: u8 = 6;
     /// [capacité, valeurs…]
-    pub const VALS: u8 = 6;
+    pub const VALS: u8 = 7;
     /// [longueur, empreinte, octets latin-1…]
-    pub const T8: u8 = 7;
+    pub const T8: u8 = 8;
     /// [longueur, empreinte, unités utf-16…]
-    pub const T16: u8 = 8;
+    pub const T16: u8 = 9;
     /// [longueur, gauche, droite] ; aplatie : [longueur, texte, 0]
-    pub const CORDE: u8 = 9;
+    pub const CORDE: u8 = 10;
     /// [empreinte, description, privé]
-    pub const SYM: u8 = 10;
+    pub const SYM: u8 = 11;
     /// [vide, f64]
-    pub const NUM: u8 = 11;
+    pub const NUM: u8 = 12;
     /// [parent, variables…]
-    pub const CTX: u8 = 12;
+    pub const CTX: u8 = 13;
     /// [proto, parent, clé, case|drapeaux, nombre, cases en ligne, transitions, table, clés] ; nombres étiquetés
-    pub const FORME: u8 = 13;
+    pub const FORME: u8 = 14;
     /// [octets, données brutes…]
-    pub const BRUT: u8 = 14;
+    pub const BRUT: u8 = 15;
     /// [instructions, constantes, caches, registres|paramètres, drapeaux, nom, forme initiale, cases conseillées, source début, source fin]
-    pub const CODE: u8 = 15;
+    pub const CODE: u8 = 16;
     /// Cellule déplacée : [nouvelle place]
-    pub const PARTIE: u8 = 16;
+    pub const PARTIE: u8 = 17;
     /// `BigInt` : [nombre de mots, signe, mots…]
-    pub const BIG: u8 = 17;
+    pub const BIG: u8 = 18;
 }
 pub const RETENUE: u32 = 1 << 8;
 /// Texte unique : comparable par référence.
@@ -93,8 +95,10 @@ pub const DICO: u32 = 1 << 11;
 pub const INEXT: u32 = 1 << 12;
 /// `globalThis` : ses propriétés sont les variables globales.
 pub const GLOBAL: u32 = 1 << 13;
-/// Tableau qui est l'objet `arguments` d'une fonction.
+/// Tableau qui est l'objet `arguments` d'une fonction ; objet qui emballe un texte. 
 pub const ARGS: u32 = 1 << 15;
+/// Objet (`k::OBJ`) qui emballe un texte : ses caractères sont des propriétés calculées.
+pub const EMBALLE: u32 = ARGS;
 /// Tableau dont certains éléments ont un accesseur ou des droits à part : ils sont dans la forme, leur
 /// case reste vide, et tout passe par le chemin général. (Le bit de `DICO`, qui ne sert qu'aux formes.)
 pub const PERCE: u32 = DICO;
@@ -266,7 +270,7 @@ impl Tas {
             k::TAB => (1, 4),
             k::FON => (1, 8),
             k::PROXY => (1, 5),
-            k::MAP => (1, 4),
+            k::MAP | k::VUE => (1, 4),
             k::VALS => (2, 2 + self.l(r, 1) as usize),
             k::CORDE => (2, 4),
             k::SYM => (2, 3),

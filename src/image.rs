@@ -7,7 +7,7 @@ use crate::vm::{rac, Vm};
 use std::io::Write;
 use std::path::Path;
 
-const MAGIE: &[u8; 8] = b"MJS0003\n";
+const MAGIE: &[u8; 8] = b"MJS0004\n";
 
 /// Octets d'une image : en-tête aligné, et tas.
 fn entete(m: &mut Vm) -> Vec<u8> {

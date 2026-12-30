@@ -518,6 +518,10 @@ ops! {$ m pc r b e i a bb c;
             ou!(m.mettre_el_loin(o, val_ent(x) as u32, v));
             suite!()
         }
+        if est_ent(x) && sorte(b, o) == k::VUE && l(b, o, 6) != crate::vues::DATAVIEW && !crate::vues::immuable(m, o) {
+            ou!(crate::vues::ecrire_el(m, o, val_ent(x) as f64, v));
+            suite!()
+        }
         let x = ou!(m.cle(x));
         // Donnée ordinaire déjà présente.
         if l(b, o, 0) & (0xff | PROTO | GLOBAL) == k::OBJ as u32 {

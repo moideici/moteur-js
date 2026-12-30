@@ -1,4 +1,5 @@
 //! Objets vus de JavaScript : clés, descripteurs, proxys, itérateurs, `Reflect`.
+use crate::vues;
 use crate::code::*;
 use crate::compile::Globales;
 use crate::natif::{a, ceci_simple, copier_props, etaler, map_avance, numero, vals_de};
@@ -44,6 +45,19 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
         if m.t.est_texte(o) || m.el(o, i) != TROU {
             let c = m.txt_ent(i as i32);
             l.push((m.t.atome(c), dr));
+        }
+    }
+    if m.t.est(o, k::OBJ) && m.t.l(o, 0) & EMBALLE != 0 {
+        let s = m.propre(o, m.rac[rac::S_INTERNE]).unwrap_or(m.rac[rac::T_VIDE]);
+        for i in 0..m.t.l(s, 1) {
+            let c = m.txt_ent(i as i32);
+            l.push((m.t.atome(c), LECTURE | FIXE));
+        }
+    }
+    if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW {
+        for i in 0..vues::longueur(m, o).unwrap_or(0) {
+            let c = m.txt_ent(i as i32);
+            l.push((m.t.atome(c), 0));
         }
     }
     let perce = m.t.est(o, k::TAB) && m.t.l(o, 0) & PERCE != 0;
@@ -158,6 +172,17 @@ pub fn descripteur(m: &mut Vm, o: V, c: R) -> Rs<Option<(V, u32)>> {
             _ => None,
         });
     }
+    if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW {
+        if let Some(n) = vues::numerique(m, c) {
+            let dr = if vues::immuable(m, o) { LECTURE | FIXE } else { 0 };
+            return Ok(vues::rang(m, o, n).map(|i| (vues::element(m, o, i), dr)));
+        }
+    }
+    if m.t.est(o, k::OBJ) && m.t.l(o, 0) & EMBALLE != 0 && m.indice(c).is_some() {
+        if let Some(v) = m.speciale(o, c) {
+            return Ok(Some((v, LECTURE | FIXE)));
+        }
+    }
     let f = m.t.l(o, 1);
     if let Some(x) = m.case(f, c) {
         let v = m.lire_case(o, m.lignes(f), x & CASE);
@@ -227,6 +252,22 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
     }
     let avant = descripteur(m, o, c)?;
     let (v, dr) = lire_desc(m, d, avant)?;
+    if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW {
+        if let Some(n) = vues::numerique(m, c) {
+            // Seule la valeur d'un élément valide peut changer ; ses droits sont fixes.
+            let Some((w, x)) = avant else { return Ok(false) };
+            if dr != x {
+                return Ok(false);
+            }
+            if x & LECTURE != 0 {
+                return Ok(meme_valeur(m, v, w));
+            }
+            if champ(m, d, "value")?.is_some() {
+                vues::ecrire_el(m, o, n, v)?;
+            }
+            return Ok(true);
+        }
+    }
     match avant {
         Some((w, x)) if x & FIXE != 0 => {
             let meme = if x & dr & ACCES != 0 { m.t.l(v, 2) == m.t.l(w, 2) && m.t.l(v, 3) == m.t.l(w, 3) } else { m.strict(v, w) };
@@ -255,7 +296,13 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
                 m.percer(o, i, c, v, dr)?;
             }
         }
-        k::FON if c == m.rac[rac::A_PROTOTYPE] => m.t.ev(o, 6, v),
+        k::FON if c == m.rac[rac::A_PROTOTYPE] && dr & ACCES == 0 && m.speciale(o, c).is_some() => {
+            m.t.ev(o, 6, v);
+            // Devenu non modifiable : noté dans la forme, où l'écriture regarde.
+            if dr & LECTURE != 0 {
+                m.redefinir(o, c, v, dr);
+            }
+        }
         _ => {
             if m.t.l(o, 0) & GLOBAL != 0 && dr & ACCES != 0 && m.t.sorte(c) != k::SYM {
                 let n = m.rust(c);
@@ -266,6 +313,33 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
         }
     }
     Ok(true)
+}
+/// Fin de `[[Set]]` quand le receveur est un proxy ou un tableau typé : sa propriété propre est lue puis
+/// (re)définie par les mêmes chemins que `Object.defineProperty`.
+pub fn poser_sur(m: &mut Vm, recu: V, c: R, v: V) -> Res {
+    if !m.t.est_objet(recu) {
+        m.refus = true;
+        return Err(m.erreur("TypeError: Cannot set property on a primitive value"));
+    }
+    let avant = descripteur(m, recu, c)?;
+    if avant.is_some_and(|x| x.1 & (LECTURE | ACCES) != 0) {
+        m.refus = true;
+        return Err(m.erreur("TypeError: Cannot assign to read only property"));
+    }
+    let d = m.objet();
+    let n = m.nom("value");
+    m.definir(d, n, v, 0);
+    if avant.is_none() {
+        for n in ["writable", "enumerable", "configurable"] {
+            let n = m.nom(n);
+            m.definir(d, n, VRAI, 0);
+        }
+    }
+    if !poser_desc(m, recu, c, d)? {
+        m.refus = true;
+        return Err(m.erreur("TypeError: Cannot define property"));
+    }
+    Ok(INDEF)
 }
 /// Pose un accesseur en gardant l'autre moitié s'il en existait un.
 pub fn def_accesseur(m: &mut Vm, o: R, c: R, (g, s): (V, V), dr: u32) {
@@ -301,6 +375,9 @@ pub fn dans(m: &mut Vm, o: V, x: V) -> Rs<bool> {
         }
         if m.a_propre(o, x) {
             return Ok(true);
+        }
+        if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW && vues::numerique(m, x).is_some() {
+            return Ok(false);
         }
         o = m.t.l(m.t.l(o, 1), 1);
     }
@@ -413,7 +490,14 @@ fn pas(m: &mut Vm, c: R) -> Rs<Result<V, V>> {
         m.t.e(c, 5, ent((i + n) as i32));
         return Ok(Ok(if n == 1 { m.caractere(s, i) } else { crate::natif::sous_texte(m, s, i, i + 2) }));
     }
-    let n = if m.t.est(s, k::TAB) { m.t.l(s, 4) } else { let l = m.lire(s, m.rac[rac::A_LENGTH])?; m.num(l)? as u32 };
+    let n = if m.t.est(s, k::TAB) {
+        m.t.l(s, 4)
+    } else if m.t.est(s, k::VUE) {
+        vues::longueur(m, s).ok_or_else(|| m.erreur("TypeError: TypedArray is detached or out of bounds"))?
+    } else {
+        let l = m.lire(s, m.rac[rac::A_LENGTH])?;
+        m.num(l)? as u32
+    };
     if i >= n {
         m.t.e(c, 3, INDEF);
         return Ok(Err(INDEF));
@@ -623,6 +707,8 @@ pub fn emballer(m: &mut Vm, v: V) -> R {
     m.definir(o, m.rac[rac::S_INTERNE], v, CACHEE);
     if m.t.est_texte(v) {
         m.definir(o, m.rac[rac::A_LENGTH], ent(m.t.l(v, 1) as i32), CACHEE | LECTURE | FIXE);
+        let h = m.t.l(o, 0);
+        m.t.e(o, 0, h | EMBALLE);
     }
     o
 }
@@ -690,15 +776,19 @@ pub fn own_keys(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let l = cles_propres(m, o)?;
     Ok(liste(m, &l))
 }
-pub fn is(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let (x, y) = (a(m, b, n, 0), a(m, b, n, 1));
+/// `SameValue` : distingue `0` de `-0`, et `NaN` est égal à lui-même.
+pub fn meme_valeur(m: &mut Vm, x: V, y: V) -> bool {
     if x == y {
-        return Ok(VRAI);
+        return true;
     }
     if let (Some(p), Some(q)) = (m.reel_de(x), m.reel_de(y)) {
-        return Ok(bool_v(p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan())));
+        return p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan());
     }
-    Ok(bool_v(m.strict(x, y)))
+    m.strict(x, y)
+}
+pub fn is(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (x, y) = (a(m, b, n, 0), a(m, b, n, 1));
+    Ok(bool_v(meme_valeur(m, x, y)))
 }
 pub fn assign(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let o = a(m, b, n, 0);
@@ -823,6 +913,14 @@ fn bloquer(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
     }
     if !m.t.est_objet(x) {
         return Ok(o);
+    }
+    if m.t.est(x, k::VUE) && m.t.l(x, 6) != vues::DATAVIEW {
+        if vues::variable(m, x) {
+            return Err(m.erreur("TypeError: Cannot prevent extensions of a resizable-buffer backed TypedArray"));
+        }
+        if niveau > 0 && vues::longueur(m, x).unwrap_or(0) > 0 {
+            return Err(m.erreur("TypeError: Cannot freeze or seal array buffer views with elements"));
+        }
     }
     let h = m.t.l(x, 0);
     m.t.e(x, 0, h | INEXT | if niveau == 2 && m.t.sorte(x) == k::TAB { FIGE } else { 0 });

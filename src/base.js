@@ -177,15 +177,21 @@
   });
 
   // ---- promesses ----
-  const PP = N.racine('promesse'), puis = PP.then;
-  function Promise(f) {
-    if (!new.target) throw new TypeError("Promise constructor cannot be invoked without 'new'");
-    if (typeof f !== 'function') throw new TypeError(`Promise resolver ${String(f)} is not a function`);
-    const [p, r, j] = N.promesse(new.target.prototype);
-    try { f(r, j); } catch (e) { j(e); }
-    return p;
-  }
-  Object.defineProperty(Promise, 'prototype', { value: PP, writable: false });
+  const puis = N.racine('promesse').then;
+  // Classe dérivée qui n'appelle pas `super` : `prototype` n'est lu qu'après le contrôle de l'argument.
+  const Promise = class Promise extends class {} {
+    constructor(f) {
+      if (typeof f !== 'function') throw new TypeError(`Promise resolver ${String(f)} is not a function`);
+      const [p, r, j] = N.promesse(new.target.prototype);
+      try { f(r, j); } catch (e) { j(e); }
+      return p;
+    }
+  };
+  Object.setPrototypeOf(Promise, Function.prototype);
+  const PP = Promise.prototype;
+  Object.setPrototypeOf(PP, PO);
+  Object.defineProperty(PP, 'then', { value: puis, writable: true, configurable: true });
+  N.racine('promesse', PP);
   const capacite = (C) => { if (C === Promise) { const [promise, resolve, reject] = N.promesse(); return { promise, resolve, reject }; } const c = {}; c.promise = new C((a, b) => { c.resolve = a; c.reject = b; }); return c; };
   const adopter = (C, v) => { if (N.estPromesse(v) && v.constructor === C) return v; if (C === Promise && !N.estPromesse(v)) return N.de(v); const c = capacite(C); c.resolve(v); return c.promise; };
   const collectif = (chaque) => function (l) {
@@ -251,71 +257,718 @@
   sorte('AsyncFunction', 'async function', 'asyncfn');
   sorte('AsyncGeneratorFunction', 'async function*', 'agenfn', FA);
 
-  // ---- tableaux d'octets : valeurs rangées dans un vrai tableau, derrière un proxy ----
-  const TAMPON = new WeakMap(), VUE = new WeakMap();
-  const ArrayBuffer = classe('ArrayBuffer', class ArrayBuffer {
-    constructor(n) { if (n < 0) throw new RangeError('Invalid array buffer length'); TAMPON.set(this, new Array(Math.trunc(n) || 0).fill(0)); }
-    get byteLength() { return TAMPON.get(this).length; } get detached() { return TAMPON.get(this).vide === true; }
-    // Les vues gardent le tableau d'origine : vidé, elles ne lisent plus rien.
-    transfer(n) { const o = TAMPON.get(this); if (o.vide) throw new TypeError('Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer'); const l = o.slice(), r = new ArrayBuffer(0); if (n !== undefined) { n = Math.max(0, Math.trunc(n) || 0); const a = l.length; l.length = n; if (n > a) l.fill(0, a); } TAMPON.set(r, l); o.length = 0; o.vide = true; return r; } transferToFixedLength(n) { return this.transfer(n); }
-    slice(d, f) { const l = TAMPON.get(this).slice(d, f), r = new ArrayBuffer(0); TAMPON.set(r, l); return r; }
-    static isView(o) { return VUE.has(o) || o instanceof DataView; }
-  });
-  const reel = (o, d, e, m) => { // IEEE 754 → octets, petit bout en premier
-    const max = (1 << e) - 1, biais = max >> 1, s = d < 0 || Object.is(d, -0) ? 1 : 0; let x = Math.abs(d), E, M;
-    if (x !== x) { E = max; M = 2 ** (m - 1); } else if (x === Infinity) { E = max; M = 0; } else if (x === 0) { E = 0; M = 0; } else {
-      E = Math.floor(Math.log2(x)); if (x / 2 ** E < 1) E--; if (x / 2 ** E >= 2) E++;
-      E = Math.max(E, 1 - biais); M = x / 2 ** E * 2 ** m; const f = Math.floor(M), r = M - f; M = r > 0.5 || r === 0.5 && f % 2 ? f + 1 : f;
-      if (M >= 2 ** (m + 1)) { M /= 2; E++; } if (M < 2 ** m) E = 0; else { M -= 2 ** m; E += biais; } if (E >= max) { E = max; M = 0; }
-    }
-    let bas = M % 2 ** (m - m % 8), haut = (M - bas) / 2 ** (m - m % 8) + E * 2 ** (m % 8) + s * 2 ** (m % 8 + e);
-    for (let i = 0; i < (m - m % 8) / 8; i++) { o.push(bas % 256); bas = Math.floor(bas / 256); } while (o.length < (1 + e + m) / 8) { o.push(haut % 256); haut = Math.floor(haut / 256); }
-    return o;
+  // ---- tampons, tableaux typés, DataView ----
+  // Les octets et l'accès aux éléments sont natifs ; ici, les vérifications et l'ordre qu'impose la norme.
+  const { tamponInit, tamponInfo, tamponTailler, tamponDetacher, tamponCeder, tamponCopier, vue, vueInfo, lireOct, ecrireOct, estConstructeur } = N;
+  const creer = Object.create, definirProp = Object.defineProperty, construire = Reflect.construct, appliquer = Reflect.apply;
+  const tronquer = Math.trunc, plusPetit = Math.min, plusGrand = Math.max, arrondirBas = Math.floor;
+  const enBig = BigInt.asIntN, texte = String, estObjet = (o) => o !== null && (typeof o === 'object' || typeof o === 'function');
+  const trierListe = PT.sort, joindre = PT.join, inverser = PT.reverse;
+  const DETACHE = 1, PARTAGE = 2, IMMUABLE = 4;
+  const chercherListe = PT.indexOf, retirerListe = PT.splice, enFile = global.queueMicrotask;
+  const entierOuInfini = (v) => { v = +v; return v !== v ? 0 : tronquer(v) + 0; };
+  const indexe = (v) => { if (v === undefined) return 0; const n = entierOuInfini(v); if (n < 0 || n > 9007199254740991) throw new RangeError('Invalid index'); return n; };
+  const relatif = (v, len) => { const n = entierOuInfini(v); return n < 0 ? plusGrand(len + n, 0) : plusPetit(n, len); };
+  const especeDe = (o, defaut) => {
+    const C = o.constructor;
+    if (C === undefined) return defaut;
+    if (!estObjet(C)) throw new TypeError('constructor is not an object');
+    const S = C[Symbol.species];
+    if (S === undefined || S === null) return defaut;
+    if (estConstructeur(S)) return S;
+    throw new TypeError('Species is not a constructor');
   };
-  const lireReel = (o, e, m) => { let v = 0; const n = o.length, k = m - m % 8; for (let i = k / 8 - 1; i >= 0; i--) v = v * 256 + o[i]; let h = 0; for (let i = n - 1; i >= k / 8; i--) h = h * 256 + o[i]; const M = h % 2 ** (m % 8) * 2 ** k + v; h = Math.floor(h / 2 ** (m % 8)); const max = (1 << e) - 1, E = h % (max + 1), s = h > max ? -1 : 1; if (E === max) return M ? NaN : s * Infinity; return s * (E ? (1 + M / 2 ** m) * 2 ** (E - (max >> 1)) : M / 2 ** m * 2 ** (1 - (max >> 1))); };
-  const entiers = (n, signe) => [(v) => { const o = []; v = Math.trunc(+v); if (v - v !== 0) v = 0; v %= 2 ** (8 * n); if (v < 0) v += 2 ** (8 * n); for (let i = 0; i < n; i++) { o.push(v % 256); v = Math.floor(v / 256); } return o; }, (o) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + o[i]; return signe && v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v; }];
-  const huit = (signe) => [(v) => { let x = BigInt.asUintN(64, v); const o = []; for (let i = 0; i < 8; i++) { o.push(Number(x & 255n)); x >>= 8n; } return o; }, (o) => { let v = 0n; for (let i = 7; i >= 0; i--) v = v << 8n | BigInt(o[i]); return signe ? BigInt.asIntN(64, v) : v; }];
-  const GENRES = { BigInt64: [8, ...huit(true)], BigUint64: [8, ...huit(false)], Int8: [1, ...entiers(1, true)], Uint8: [1, ...entiers(1)], Uint8Clamped: [1, (v) => { v = Math.min(255, Math.max(0, +v || 0)); const f = Math.floor(v), r = v - f; return [r > 0.5 || r === 0.5 && f % 2 ? f + 1 : f]; }, (o) => o[0]], Int16: [2, ...entiers(2, true)], Uint16: [2, ...entiers(2)], Int32: [4, ...entiers(4, true)], Uint32: [4, ...entiers(4)], Float32: [4, (v) => reel([], +v, 8, 23), (o) => lireReel(o, 8, 23)], Float64: [8, (v) => reel([], +v, 11, 52), (o) => lireReel(o, 11, 52)] };
-  const rang = (c) => { if (typeof c !== 'string') return -1; const c0 = c.charCodeAt(0); if (!(c0 >= 48 && c0 <= 57)) return -1; const i = +c; return i >= 0 && String(i) === c ? i : -1; };
-  const PIEGES = {
-    get(o, c, r) { const i = rang(c); if (i < 0) return Reflect.get(o, c, r); const v = o.vue; if (i < v.n && !v.o.vide) return v.lire(v.o.slice(v.d + i * v.t, v.d + i * v.t + v.t)); },
-    set(o, c, x, r) { const i = rang(c); if (i < 0) return Reflect.set(o, c, x, o); const v = o.vue; if (i < v.n && !v.o.vide) { const l = v.ecrire(x); for (let j = 0; j < v.t; j++) v.o[v.d + i * v.t + j] = l[j]; } return true; },
-    has(o, c) { const i = rang(c); return i < 0 ? c in o : i < o.vue.n; },
-    ownKeys(o) { const l = []; for (let i = 0; i < o.vue.n; i++) l.push(String(i)); return l; },
-    getOwnPropertyDescriptor(o, c) { const i = rang(c); if (i < 0) return Object.getOwnPropertyDescriptor(o, c); if (i < o.vue.n) return { value: PIEGES.get(o, c), writable: true, enumerable: true, configurable: true }; },
-  };
-  class TypedArray {
-    constructor(a, d, n) {
-      const [t, ecrire, lire] = GENRES[new.target.genre]; let b, l;
-      if (a instanceof ArrayBuffer) { b = a; d = Math.trunc(d) || 0; if (d % t) throw new RangeError('start offset of typed array should be a multiple of ' + t); n = n === undefined ? Math.floor((b.byteLength - d) / t) : Math.trunc(n); if (d + n * t > b.byteLength || n < 0) throw new RangeError('Invalid typed array length: ' + n); }
-      else { if (a !== null && typeof a === 'object') { l = Array.from(a); n = l.length; } else n = Math.trunc(a) || 0; if (n < 0) throw new RangeError('Invalid typed array length: ' + n); d = 0; b = new ArrayBuffer(n * t); }
-      Object.defineProperty(this, 'vue', { value: { b, o: TAMPON.get(b), d, n, t, ecrire, lire } });
-      const p = new Proxy(this, PIEGES); VUE.set(p, this.vue);
-      if (l) for (let i = 0; i < n; i++) p[i] = l[i];
-      return p;
-    }
-    get length() { const v = this.vue; return v.o.vide ? 0 : v.n; } get buffer() { return this.vue.b; } get byteOffset() { const v = this.vue; return v.o.vide ? 0 : v.d; } get byteLength() { const v = this.vue; return v.o.vide ? 0 : v.n * v.t; } get BYTES_PER_ELEMENT() { return this.vue.t; }
-    get [T]() { return this.constructor.name; }
-    set(l, d = 0) { l = Array.from(l); if (l.length + d > this.length) throw new RangeError('offset is out of bounds'); for (let i = 0; i < l.length; i++) this[d + i] = l[i]; }
-    subarray(d, f) { const n = this.length; d = borne(d, n, 0); f = Math.max(borne(f, n, n), d); return new this.constructor(this.buffer, this.byteOffset + d * this.vue.t, f - d); }
-    slice(d, f) { return new this.constructor(PT.slice.call(this, d, f)); }
-    map(f, t) { return new this.constructor(PT.map.call(this, f, t)); }
-    filter(f, t) { return new this.constructor(PT.filter.call(this, f, t)); }
-    toString() { return this.join(); }
-    static from(l, f, t) { return new this(Array.from(l, f, t)); }
-    static of(...l) { return new this(l); }
-  }
-  const emprunts = {};
-  for (const n of ['at', 'copyWithin', 'every', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'forEach', 'includes', 'indexOf', 'join', 'lastIndexOf', 'reduce', 'reduceRight', 'reverse', 'some', 'values', 'keys', 'entries']) emprunts[n] = PT[n];
-  emprunts.sort = function (f) { return PT.sort.call(this, f || ((a, b) => a < b ? -1 : a > b ? 1 : a - b || 0)); };
-  emprunts[I] = PT.values;
-  mettre(TypedArray.prototype, emprunts);
-  const types = {};
-  for (const g in GENRES) { const n = g.replace('Clamped', '') + (g === 'Uint8Clamped' ? 'ClampedArray' : 'Array'); const C = { [n]: class extends TypedArray {} }[n]; Object.defineProperty(C, 'genre', { value: g }); Object.defineProperty(C, 'BYTES_PER_ELEMENT', { value: GENRES[g][0] }); types[n] = C; }
-  const DataView = classe('DataView', class DataView { constructor(b, d = 0, n = b.byteLength - d) { this.buffer = b; this.byteOffset = d; this.byteLength = n; } });
-  for (const g in GENRES) if (g !== 'Uint8Clamped') { const [t, ecrire, lire] = GENRES[g]; mettre(DataView.prototype, { ['get' + g](i, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = TAMPON.get(this.buffer).slice(this.byteOffset + i, this.byteOffset + i + t); return lire(le ? l : l.reverse()); }, ['set' + g](i, v, le) { if (i < 0 || i + t > this.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); const l = ecrire(v), o = TAMPON.get(this.buffer); if (!le) l.reverse(); for (let j = 0; j < t; j++) o[this.byteOffset + i + j] = l[j]; } }); }
+  const getters = (cible, source) => { for (const c of Reflect.ownKeys(source)) { const d = Object.getOwnPropertyDescriptor(source, c); d.enumerable = false; definirProp(cible, c, d); } };
+  const espece = (C) => getters(C, { get [Symbol.species]() { return this; } });
+  // Un constructeur qui ne crée son objet qu'au moment voulu par la norme (donc sans lire `prototype`
+  // d'avance) : c'est une classe dérivée qui n'appelle pas `super`.
+  const detacherDeBase = (C) => { Object.setPrototypeOf(C, Function.prototype); Object.setPrototypeOf(C.prototype, PO); return C; };
+  class Base {}
 
-  mettre(global, { Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, DataView, ...types });
+  // -- ArrayBuffer et SharedArrayBuffer --
+  // Genre du tampon (partagé ou non) exigé par chaque méthode.
+  const tampon = (o, partage) => { const d = tamponInfo(o, 2); if (d === undefined || !(d & PARTAGE) !== !partage) throw new TypeError(`Receiver is not ${partage ? 'a Shared' : 'an '}ArrayBuffer`); return d; };
+  const attache = (o) => { if (tamponInfo(o, 2) & DETACHE) throw new TypeError('ArrayBuffer is detached'); };
+  const taille = (o) => tamponInfo(o, 0);
+  const maximum = (options) => { if (!estObjet(options)) return -1; const m = options.maxByteLength; return m === undefined ? -1 : indexe(m); };
+  const poserTampon = (nt, defaut, longueur, options, drapeaux) => {
+    const n = indexe(longueur), max = maximum(options);
+    if (max >= 0 && n > max) throw new RangeError('byteLength exceeds maxByteLength');
+    return tamponInit(creer(protoDe(nt, defaut)), n, max, drapeaux);
+  };
+  class ArrayBuffer extends Base {
+    constructor(length) { return poserTampon(new.target, PAB, length, arguments[1], 0); }
+  }
+  detacherDeBase(ArrayBuffer);
+  const PAB = ArrayBuffer.prototype;
+  mettre(ArrayBuffer, { isView(o) { return vueInfo(o, 0) !== undefined; } });
+  espece(ArrayBuffer);
+  const neufTampon = (n, max, drapeaux) => { const o = creer(PAB); tamponInit(o, n, max, drapeaux); return o; };
+  const copierVers = (source, C, n, debut, fin, immuable) => {
+    const cible = new C(n);
+    tampon(cible, false);
+    if (cible === source) throw new TypeError('species returned the same buffer');
+    attache(cible);
+    if (tamponInfo(cible, 2) & IMMUABLE) throw new TypeError('ArrayBuffer is immutable');
+    if (taille(cible) < n) throw new TypeError('species returned a buffer that is too small');
+    attache(source);
+    const actuelle = taille(source);
+    if (debut < actuelle) tamponCopier(cible, 0, source, debut, plusPetit(fin - debut, actuelle - debut));
+    return cible;
+  };
+  const ceder = (o, longueur, garderMax, immuable) => {
+    const d = tampon(o, false);
+    const n = longueur === undefined ? taille(o) : indexe(longueur);
+    attache(o);
+    if (d & IMMUABLE) throw new TypeError('ArrayBuffer is immutable');
+    const max = garderMax ? tamponInfo(o, 1) : -1;
+    if (max >= 0 && n > max) throw new RangeError('length exceeds maxByteLength');
+    return tamponCeder(o, creer(PAB), n, max, immuable ? IMMUABLE : 0);
+  };
+  getters(PAB, {
+    get byteLength() { tampon(this, false); return taille(this); },
+    get maxByteLength() { tampon(this, false); const m = tamponInfo(this, 1); return m < 0 || tamponInfo(this, 2) & DETACHE ? taille(this) : m; },
+    get resizable() { tampon(this, false); return tamponInfo(this, 1) >= 0; },
+    get detached() { return (tampon(this, false) & DETACHE) !== 0; },
+    get immutable() { return (tampon(this, false) & IMMUABLE) !== 0; },
+  });
+  mettre(PAB, {
+    resize(n) {
+      tampon(this, false);
+      if (tamponInfo(this, 1) < 0) throw new TypeError('ArrayBuffer is not resizable');
+      n = indexe(n);
+      attache(this);
+      if (n > tamponInfo(this, 1)) throw new RangeError('length exceeds maxByteLength');
+      tamponTailler(this, n);
+    },
+    slice(start, end) {
+      const d = tampon(this, false);
+      attache(this);
+      const len = taille(this), debut = relatif(start, len), fin = end === undefined ? len : relatif(end, len), n = plusGrand(fin - debut, 0);
+      return copierVers(this, especeDe(this, ArrayBuffer), n, debut, fin);
+    },
+    sliceToImmutable(start, end) {
+      tampon(this, false);
+      attache(this);
+      const len = taille(this), debut = relatif(start, len), fin = end === undefined ? len : relatif(end, len), n = plusGrand(fin - debut, 0);
+      attache(this);
+      if (taille(this) < fin) throw new RangeError('buffer shrank');
+      const o = neufTampon(n, -1, 0);
+      tamponCopier(o, 0, this, debut, n);
+      return tamponCeder(o, creer(PAB), n, -1, IMMUABLE);
+    },
+    transfer() { return ceder(this, arguments[0], true); },
+    transferToFixedLength() { return ceder(this, arguments[0], false); },
+    transferToImmutable() { return ceder(this, arguments[0], false, true); },
+  });
+  marque(PAB, 'ArrayBuffer');
+  class SharedArrayBuffer extends Base {
+    constructor(length) { return poserTampon(new.target, PSAB, length, arguments[1], PARTAGE); }
+  }
+  detacherDeBase(SharedArrayBuffer);
+  const PSAB = SharedArrayBuffer.prototype;
+  espece(SharedArrayBuffer);
+  getters(PSAB, {
+    get byteLength() { tampon(this, true); return taille(this); },
+    get maxByteLength() { tampon(this, true); const m = tamponInfo(this, 1); return m < 0 ? taille(this) : m; },
+    get growable() { tampon(this, true); return tamponInfo(this, 1) >= 0; },
+  });
+  mettre(PSAB, {
+    grow(n) {
+      tampon(this, true);
+      if (tamponInfo(this, 1) < 0) throw new TypeError('SharedArrayBuffer is not growable');
+      n = indexe(n);
+      if (n > tamponInfo(this, 1) || n < taille(this)) throw new RangeError('Invalid length');
+      tamponTailler(this, n);
+    },
+    slice(start, end) {
+      tampon(this, true);
+      const len = taille(this), debut = relatif(start, len), fin = end === undefined ? len : relatif(end, len), n = plusGrand(fin - debut, 0);
+      const cible = new (especeDe(this, SharedArrayBuffer))(n);
+      tampon(cible, true);
+      if (cible === this) throw new TypeError('species returned the same buffer');
+      if (taille(cible) < n) throw new TypeError('species returned a buffer that is too small');
+      tamponCopier(cible, 0, this, debut, n);
+      return cible;
+    },
+  });
+  marque(PSAB, 'SharedArrayBuffer');
+
+  // -- tableaux typés --
+  const NOMS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
+  const OCTETS = [1, 1, 1, 2, 2, 4, 4, 2, 4, 8, 8, 8];
+  const grand = (g) => g >= 10;
+  // Longueur d'un tableau typé utilisable : ni détaché, ni hors des limites.
+  const valide = (o) => { const g = vueInfo(o, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); const n = vueInfo(o, 4); if (n < 0) throw new TypeError('TypedArray is detached or out of bounds'); return n; };
+  const modifiable = (o) => { const n = valide(o); if (tamponInfo(vueInfo(o, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable'); return n; };
+  const protoDe = (nt, defaut) => { const p = nt.prototype; return estObjet(p) ? p : defaut; };
+  const allouer = (proto, g, n) => vue(proto, neufTampon(n * OCTETS[g], -1, 0), 0, n, g);
+  const contenu = (v, g) => grand(g) ? enBig(64, v) : +v;
+  function TypedArray() { throw new TypeError('Abstract class TypedArray not directly constructable'); }
+  const PTA = TypedArray.prototype;
+  definirProp(TypedArray, 'prototype', { value: PTA, writable: false });
+  const fabriquer = (g, nt, defaut, args) => {
+    const [a, b, c] = args, o = OCTETS[g];
+    if (!estObjet(a)) {
+      const n = indexe(a);
+      return allouer(protoDe(nt, defaut), g, n);
+    }
+    const proto = protoDe(nt, defaut);
+    const gs = vueInfo(a, 0);
+    if (gs !== undefined && gs !== 12) {
+      const n = vueInfo(a, 4);
+      if (n < 0) throw new TypeError('TypedArray is out of bounds');
+      const t = allouer(proto, g, n);
+      if (grand(g) !== grand(gs)) throw new TypeError('Cannot mix BigInt and other types');
+      if (g === gs) tamponCopier(vueInfo(t, 1), 0, vueInfo(a, 1), vueInfo(a, 2), n * o);
+      else for (let i = 0; i < n; i++) t[i] = a[i];
+      return t;
+    }
+    if (tamponInfo(a, 0) !== undefined) {
+      const debut = indexe(b);
+      if (debut % o) throw new RangeError(`start offset of ${NOMS[g]} should be a multiple of ${o}`);
+      let n = c === undefined ? undefined : indexe(c);
+      attache(a);
+      const total = taille(a);
+      if (n === undefined && tamponInfo(a, 1) >= 0) {
+        if (debut > total) throw new RangeError('start offset is outside the bounds of the buffer');
+      } else {
+        if (n === undefined) {
+          if (total % o) throw new RangeError(`byte length of ${NOMS[g]} should be a multiple of ${o}`);
+          if (total < debut) throw new RangeError('start offset is outside the bounds of the buffer');
+          n = (total - debut) / o;
+        } else if (debut + n * o > total) throw new RangeError('Invalid typed array length: ' + n);
+      }
+      return vue(proto, a, debut, n, g);
+    }
+    const iter = a[I];
+    let l;
+    if (iter !== undefined && iter !== null) {
+      if (typeof iter !== 'function') throw new TypeError('@@iterator is not callable');
+      l = enListe(a, iter);
+    } else l = a;
+    const n = longueur(l);
+    const t = allouer(proto, g, n);
+    for (let i = 0; i < n; i++) t[i] = l[i];
+    return t;
+  };
+  const enListe = (a, iter) => {
+    const it = appliquer(iter, a, []);
+    if (!estObjet(it)) throw new TypeError('iterator is not an object');
+    const suite = it.next, l = [];
+    for (let k = 0; ; k++) {
+      const r = appliquer(suite, it, []);
+      if (!estObjet(r)) throw new TypeError('iterator result is not an object');
+      if (r.done) return l;
+      definirProp(l, k, { value: r.value, writable: true, enumerable: true, configurable: true });
+    }
+  };
+  const types = {}, protos = [];
+  NOMS.forEach((nom, g) => {
+    const C = { [nom]: class extends TypedArray { constructor() { if (new.target === undefined) throw 0; return fabriquer(g, new.target, protos[g], arguments); } } }[nom];
+    protos[g] = C.prototype;
+    definirProp(C, 'BYTES_PER_ELEMENT', { value: OCTETS[g] });
+    definirProp(C.prototype, 'BYTES_PER_ELEMENT', { value: OCTETS[g] });
+    definirProp(C, 'length', { value: 3 });
+    types[nom] = C;
+  });
+  // Nouveau tableau par le constructeur demandé, vérifié.
+  const creerTA = (C, args, ecrit) => {
+    const t = construire(C, args);
+    const n = ecrit === false ? valide(t) : modifiable(t);
+    if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('TypedArray is too small');
+    return t;
+  };
+  const selonEspece = (o, args, ecrit) => {
+    const g = vueInfo(o, 0);
+    const t = creerTA(especeDe(o, types[NOMS[g]]), args, ecrit);
+    if (grand(vueInfo(t, 0)) !== grand(g)) throw new TypeError('content type mismatch');
+    return t;
+  };
+  const meme = (o, n) => allouer(protos[vueInfo(o, 0)], vueInfo(o, 0), n);
+  getters(PTA, {
+    get buffer() { const g = vueInfo(this, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); return vueInfo(this, 1); },
+    get byteLength() { const g = vueInfo(this, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); const n = vueInfo(this, 4); return n < 0 ? 0 : n * OCTETS[g]; },
+    get byteOffset() { const g = vueInfo(this, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); return vueInfo(this, 4) < 0 ? 0 : vueInfo(this, 2); },
+    get length() { const g = vueInfo(this, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); return plusGrand(vueInfo(this, 4), 0); },
+    get [T]() { const g = vueInfo(this, 0); return g === undefined || g === 12 ? undefined : NOMS[g]; },
+  });
+  const trier = (o, n, f) => {
+    const l = [];
+    for (let i = 0; i < n; i++) l[i] = o[i];
+    return appliquer(trierListe, l, [f === undefined ? (a, b) => a < b ? -1 : a > b ? 1 : a !== a ? (b !== b ? 0 : 1) : b !== b ? -1 : a === 0 && b === 0 ? (1 / a < 1 / b ? -1 : 1 / a > 1 / b ? 1 : 0) : 0 : (a, b) => { const v = +f(a, b); return v !== v ? 0 : v; }]);
+  };
+  const comparateur = (f) => { if (f !== undefined && typeof f !== 'function') throw new TypeError('The comparison function must be either a function or undefined'); };
+  mettre(PTA, {
+    at(index) { const n = valide(this); let k = entierOuInfini(index); if (k < 0) k += n; return k < 0 || k >= n ? undefined : this[k]; },
+    copyWithin(target, start) {
+      const n = modifiable(this), g = vueInfo(this, 0), e = arguments[2];
+      let vers = relatif(target, n), de = relatif(start, n);
+      let compte = plusPetit((e === undefined ? n : relatif(e, n)) - de, n - vers);
+      if (compte > 0) {
+        const actuelle = valide(this);
+        compte = plusPetit(compte, actuelle - de, actuelle - vers);
+        if (compte > 0) { const b = vueInfo(this, 1), d = vueInfo(this, 2), o = OCTETS[g]; tamponCopier(b, d + vers * o, b, d + de * o, compte * o); }
+      }
+      return this;
+    },
+    entries() { valide(this); return iterateur(pTab, 2, this); },
+    every(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) if (!appliquer(callbackfn, t, [this[i], i, this])) return false; return true; },
+    fill(value) {
+      const n = modifiable(this), g = vueInfo(this, 0), s = arguments[1], e = arguments[2];
+      const v = contenu(value, g);
+      let k = relatif(s, n);
+      let fin = e === undefined ? n : relatif(e, n);
+      fin = plusPetit(fin, valide(this));
+      for (; k < fin; k++) this[k] = v;
+      return this;
+    },
+    filter(callbackfn) {
+      const n = valide(this), t = arguments[1], garde = [];
+      fonction(callbackfn);
+      let c = 0;
+      for (let i = 0; i < n; i++) { const v = this[i]; if (appliquer(callbackfn, t, [v, i, this])) definirProp(garde, c++, { value: v, writable: true, enumerable: true, configurable: true }); }
+      const r = selonEspece(this, [c]);
+      for (let i = 0; i < c; i++) r[i] = garde[i];
+      return r;
+    },
+    find(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = 0; i < n; i++) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
+    findIndex(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = 0; i < n; i++) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
+    findLast(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = n - 1; i >= 0; i--) { const v = this[i]; if (appliquer(predicate, t, [v, i, this])) return v; } },
+    findLastIndex(predicate) { const n = valide(this), t = arguments[1]; fonction(predicate); for (let i = n - 1; i >= 0; i--) if (appliquer(predicate, t, [this[i], i, this])) return i; return -1; },
+    forEach(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) appliquer(callbackfn, t, [this[i], i, this]); },
+    includes(searchElement) {
+      const n = valide(this);
+      if (n === 0) return false;
+      let k = entierOuInfini(arguments[1]);
+      if (k === Infinity) return false;
+      if (k < 0) k = plusGrand(n + k, 0);
+      for (; k < n; k++) { const x = this[k]; if (x === searchElement || x !== x && searchElement !== searchElement) return true; }
+      return false;
+    },
+    indexOf(searchElement) {
+      const n = valide(this);
+      if (n === 0) return -1;
+      let k = entierOuInfini(arguments[1]);
+      if (k === Infinity) return -1;
+      if (k < 0) k = plusGrand(n + k, 0);
+      const actuelle = plusGrand(vueInfo(this, 4), 0);
+      for (; k < n && k < actuelle; k++) if (this[k] === searchElement) return k;
+      return -1;
+    },
+    join(separator) {
+      const n = valide(this), s = separator === undefined ? ',' : `${separator}`;
+      let r = '';
+      for (let i = 0; i < n; i++) { if (i) r += s; const v = this[i]; if (v !== undefined) r += v; }
+      return r;
+    },
+    keys() { valide(this); return iterateur(pTab, 1, this); },
+    lastIndexOf(searchElement) {
+      const n = valide(this);
+      if (n === 0) return -1;
+      let k = arguments.length > 1 ? entierOuInfini(arguments[1]) : n - 1;
+      if (k === -Infinity) return -1;
+      k = k >= 0 ? plusPetit(k, n - 1) : n + k;
+      const actuelle = plusGrand(vueInfo(this, 4), 0);
+      for (; k >= 0; k--) if (k < actuelle && this[k] === searchElement) return k;
+      return -1;
+    },
+    map(callbackfn) {
+      const n = valide(this), t = arguments[1];
+      fonction(callbackfn);
+      const r = selonEspece(this, [n]);
+      for (let i = 0; i < n; i++) r[i] = appliquer(callbackfn, t, [this[i], i, this]);
+      return r;
+    },
+    reduce(callbackfn) {
+      const n = valide(this);
+      fonction(callbackfn);
+      let k = 0, acc;
+      if (arguments.length > 1) acc = arguments[1];
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[0]; k = 1; }
+      for (; k < n; k++) acc = callbackfn(acc, this[k], k, this);
+      return acc;
+    },
+    reduceRight(callbackfn) {
+      const n = valide(this);
+      fonction(callbackfn);
+      let k = n - 1, acc;
+      if (arguments.length > 1) acc = arguments[1];
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[k--]; }
+      for (; k >= 0; k--) acc = callbackfn(acc, this[k], k, this);
+      return acc;
+    },
+    reverse() {
+      const n = modifiable(this);
+      for (let i = 0, j = n - 1; i < j; i++, j--) { const x = this[i]; this[i] = this[j]; this[j] = x; }
+      return this;
+    },
+    set(source) {
+      const g = vueInfo(this, 0);
+      if (g === undefined || g === 12) throw new TypeError('this is not a typed array');
+      if (tamponInfo(vueInfo(this, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
+      const debut = entierOuInfini(arguments[1]);
+      if (debut < 0) throw new RangeError('offset is out of bounds');
+      const gs = vueInfo(source, 0);
+      if (gs !== undefined && gs !== 12) {
+        const n = valide(this), ns = vueInfo(source, 4);
+        if (ns < 0) throw new TypeError('source is out of bounds');
+        if (ns + debut > n) throw new RangeError('offset is out of bounds');
+        if (grand(g) !== grand(gs)) throw new TypeError('Cannot mix BigInt and other types');
+        const b = vueInfo(this, 1), bs = vueInfo(source, 1), o = OCTETS[g], d = vueInfo(this, 2) + debut * o, ds = vueInfo(source, 2);
+        if (g === gs) tamponCopier(b, d, bs, ds, ns * o);
+        else if (b === bs) { const l = []; for (let i = 0; i < ns; i++) l[i] = source[i]; for (let i = 0; i < ns; i++) this[debut + i] = l[i]; }
+        else for (let i = 0; i < ns; i++) this[debut + i] = source[i];
+        return;
+      }
+      const n = valide(this);
+      if (source === undefined || source === null) throw new TypeError('Cannot convert undefined or null to object');
+      const l = typeof source === 'string' ? source : Object(source), ns = longueur(l);
+      if (ns + debut > n) throw new RangeError('offset is out of bounds');
+      for (let i = 0; i < ns; i++) { const v = contenu(l[i], g); this[debut + i] = v; }
+    },
+    slice(start, end) {
+      const n = valide(this), g = vueInfo(this, 0);
+      let k = relatif(start, n), fin = end === undefined ? n : relatif(end, n);
+      let compte = plusGrand(fin - k, 0);
+      const r = selonEspece(this, [compte]);
+      if (compte > 0) {
+        fin = plusPetit(fin, valide(this));
+        compte = plusGrand(fin - k, 0);
+        const gr = vueInfo(r, 0);
+        if (gr === g && vueInfo(r, 1) !== vueInfo(this, 1)) {
+          const o = OCTETS[g];
+          tamponCopier(vueInfo(r, 1), vueInfo(r, 2), vueInfo(this, 1), vueInfo(this, 2) + k * o, plusPetit(compte, vueInfo(r, 4)) * o);
+        } else if (gr === g) {
+          // Même tampon : la norme copie octet par octet, dans l'ordre, et les plages peuvent se chevaucher.
+          const o = OCTETS[g], b = vueInfo(this, 1), de = vueInfo(this, 2) + k * o, vers = vueInfo(r, 2), m = plusPetit(compte, vueInfo(r, 4)) * o;
+          for (let i = 0; i < m; i++) ecrireOct(b, vers + i, 1, true, lireOct(b, de + i, 1, true));
+        } else for (let i = 0; i < compte; i++, k++) r[i] = this[k];
+      }
+      return r;
+    },
+    some(callbackfn) { const n = valide(this), t = arguments[1]; fonction(callbackfn); for (let i = 0; i < n; i++) if (appliquer(callbackfn, t, [this[i], i, this])) return true; return false; },
+    sort(comparefn) {
+      comparateur(comparefn);
+      const n = modifiable(this), l = trier(this, n, comparefn);
+      for (let i = 0; i < n; i++) this[i] = l[i];
+      return this;
+    },
+    subarray(start, end) {
+      const g = vueInfo(this, 0);
+      if (g === undefined || g === 12) throw new TypeError('this is not a typed array');
+      const n = plusGrand(vueInfo(this, 4), 0);
+      const k = relatif(start, n);
+      const fin = end === undefined ? undefined : relatif(end, n);
+      const b = vueInfo(this, 1), debut = vueInfo(this, 2) + k * OCTETS[g];
+      const args = vueInfo(this, 3) < 0 && end === undefined ? [b, debut] : [b, debut, plusGrand((fin === undefined ? n : fin) - k, 0)];
+      const C = especeDe(this, types[NOMS[g]]);
+      const r = construire(C, args);
+      valide(r);
+      if (grand(vueInfo(r, 0)) !== grand(g)) throw new TypeError('content type mismatch');
+      return r;
+    },
+    toLocaleString() {
+      const n = valide(this);
+      let r = '';
+      for (let i = 0; i < n; i++) { if (i) r += ','; const v = this[i]; if (v !== undefined) r += `${v.toLocaleString()}`; }
+      return r;
+    },
+    toReversed() { const n = valide(this), r = meme(this, n); for (let i = 0; i < n; i++) r[i] = this[n - 1 - i]; return r; },
+    toSorted(comparefn) {
+      comparateur(comparefn);
+      const n = valide(this), r = meme(this, n), l = trier(this, n, comparefn);
+      for (let i = 0; i < n; i++) r[i] = l[i];
+      return r;
+    },
+    values() { valide(this); return iterateur(pTab, 0, this); },
+    with(index, value) {
+      const n = valide(this), g = vueInfo(this, 0);
+      let k = entierOuInfini(index);
+      if (k < 0) k += n;
+      const v = contenu(value, g);
+      if (k < 0 || k >= vueInfo(this, 4)) throw new RangeError('Invalid typed array index');
+      const r = meme(this, n);
+      for (let i = 0; i < n; i++) r[i] = i === k ? v : this[i];
+      return r;
+    },
+  });
+  definirProp(PTA, I, { value: PTA.values, writable: true, configurable: true });
+  definirProp(PTA, 'toString', { value: PT.toString, writable: true, configurable: true });
+  espece(TypedArray);
+  mettre(TypedArray, {
+    from(source) {
+      const C = this, mapfn = arguments[1], t = arguments[2];
+      if (!estConstructeur(C)) throw new TypeError('this is not a constructor');
+      if (mapfn !== undefined) fonction(mapfn);
+      const iter = source[I];
+      let l;
+      if (iter !== undefined && iter !== null) {
+        if (typeof iter !== 'function') throw new TypeError('@@iterator is not callable');
+        l = enListe(source, iter);
+      } else {
+        if (source === undefined || source === null) throw new TypeError('Cannot convert undefined or null to object');
+        l = Object(source);
+      }
+      const n = longueur(l), r = creerTA(C, [n]);
+      for (let k = 0; k < n; k++) r[k] = mapfn === undefined ? l[k] : appliquer(mapfn, t, [l[k], k]);
+      return r;
+    },
+    of() {
+      const C = this, n = arguments.length;
+      if (!estConstructeur(C)) throw new TypeError('this is not a constructor');
+      const r = creerTA(C, [n]);
+      for (let k = 0; k < n; k++) r[k] = arguments[k];
+      return r;
+    },
+  });
+
+  // -- Uint8Array en base64 et en hexadécimal --
+  const A64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', A64U = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const indexTexte = String.prototype.indexOf, caractere = String.prototype.charAt;
+  const u8 = (o) => { if (vueInfo(o, 0) !== 1) throw new TypeError('this is not a Uint8Array'); };
+  const u8Valide = (o) => { u8(o); const n = vueInfo(o, 4); if (n < 0) throw new TypeError('Uint8Array is out of bounds'); return n; };
+  const options = (o) => { if (o === undefined) return {}; if (!estObjet(o)) throw new TypeError('options must be an object'); return o; };
+  const unDe = (v, liste) => { if (v === undefined) return liste[0]; for (const x of liste) if (v === x) return x; throw new TypeError('invalid option value'); };
+  const chaine = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return s; };
+  const reglages = (o) => { o = options(o); const alphabet = unDe(o.alphabet, ['base64', 'base64url']); return [alphabet === 'base64' ? A64 : A64U, unDe(o.lastChunkHandling, ['loose', 'strict', 'stop-before-partial'])]; };
+  const espaceSaut = (s, i) => { while (i < s.length) { const c = s[i]; if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\f' && c !== '\r') break; i++; } return i; };
+  const octetsDe = (groupe, n, l) => { l[l.length] = groupe >> 16 & 255; if (n > 1) l[l.length] = groupe >> 8 & 255; if (n > 2) l[l.length] = groupe & 255; };
+  // Rend [caractères lus, octets, erreur].
+  const de64 = (s, alphabet, mode, max) => {
+    const l = [];
+    let lu = 0, groupe = 0, k = 0, i = 0;
+    if (max === 0) return [0, l];
+    for (;;) {
+      i = espaceSaut(s, i);
+      if (i === s.length) {
+        if (k > 0) {
+          if (mode === 'stop-before-partial') return [lu, l];
+          if (mode === 'strict' || k === 1) return [lu, l, 'unterminated base64'];
+          octetsDe(groupe << 6 * (4 - k), k - 1, l);
+        }
+        return [s.length, l];
+      }
+      let c = s[i++];
+      if (c === '=') {
+        if (k < 2) return [lu, l, 'unexpected padding'];
+        i = espaceSaut(s, i);
+        if (k === 2) {
+          if (i === s.length) return mode === 'stop-before-partial' ? [lu, l] : [lu, l, 'malformed padding'];
+          if (s[i] === '=') i = espaceSaut(s, i + 1);
+          else return [lu, l, 'malformed padding'];
+        }
+        if (i < s.length) return [lu, l, 'unexpected data after padding'];
+        if (mode === 'strict' && groupe & (k === 2 ? 15 : 3)) return [lu, l, 'non-zero padding bits'];
+        octetsDe(groupe << 6 * (4 - k), k - 1, l);
+        return [s.length, l];
+      }
+      const v = appliquer(indexTexte, alphabet, [c]);
+      if (v < 0) return [lu, l, 'invalid character'];
+      const reste = max - l.length;
+      if (reste === 1 && k === 2 || reste === 2 && k === 3) return [lu, l];
+      groupe = groupe * 64 + v;
+      if (++k === 4) {
+        octetsDe(groupe, 3, l);
+        groupe = 0; k = 0; lu = i;
+        if (l.length === max) return [lu, l];
+      }
+    }
+  };
+  const HEXA = '0123456789abcdef', chiffre = (c) => { const v = appliquer(indexTexte, '0123456789abcdefABCDEF', [c]); return v > 15 ? v - 6 : v; };
+  const deHexa = (s, max) => {
+    const l = [];
+    if (s.length % 2) return [0, l, 'odd length'];
+    let lu = 0;
+    while (lu < s.length && l.length < max) {
+      const a = chiffre(s[lu]), b = chiffre(s[lu + 1]);
+      if (a < 0 || b < 0) return [lu, l, 'invalid hex digit'];
+      l[l.length] = a * 16 + b; lu += 2;
+    }
+    return [lu, l];
+  };
+  const remplir = (t, [lu, l, erreur]) => {
+    for (let i = 0; i < l.length; i++) t[i] = l[i];
+    if (erreur) throw new SyntaxError(erreur);
+    return { read: lu, written: l.length };
+  };
+  const enTampon = ([, l, erreur]) => { if (erreur) throw new SyntaxError(erreur); const t = allouer(protos[1], 1, l.length); for (let i = 0; i < l.length; i++) t[i] = l[i]; return t; };
+  const U8 = types.Uint8Array;
+  mettre(U8, {
+    fromBase64(string) { chaine(string); const [al, mode] = reglages(arguments[1]); return enTampon(de64(string, al, mode, Infinity)); },
+    fromHex(string) { chaine(string); return enTampon(deHexa(string, Infinity)); },
+  });
+  mettre(U8.prototype, {
+    toBase64() {
+      u8(this);
+      const o = options(arguments[0]), alphabet = unDe(o.alphabet, ['base64', 'base64url']) === 'base64' ? A64 : A64U, sansBourre = !!o.omitPadding;
+      const n = u8Valide(this);
+      let r = '';
+      for (let i = 0; i < n; i += 3) {
+        const v = this[i] << 16 | this[i + 1] << 8 | this[i + 2], reste = n - i;
+        r += alphabet[v >> 18] + alphabet[v >> 12 & 63] + (reste > 1 ? alphabet[v >> 6 & 63] : sansBourre ? '' : '=') + (reste > 2 ? alphabet[v & 63] : sansBourre ? '' : '=');
+      }
+      return r;
+    },
+    toHex() { u8(this); const n = u8Valide(this); let r = ''; for (let i = 0; i < n; i++) { const v = this[i]; r += HEXA[v >> 4] + HEXA[v & 15]; } return r; },
+    setFromBase64(string) {
+      u8(this);
+      if (tamponInfo(vueInfo(this, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
+      chaine(string);
+      const [al, mode] = reglages(arguments[1]);
+      const n = u8Valide(this);
+      return remplir(this, de64(string, al, mode, n));
+    },
+    setFromHex(string) {
+      u8(this);
+      if (tamponInfo(vueInfo(this, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
+      chaine(string);
+      const n = u8Valide(this);
+      return remplir(this, deHexa(string, n));
+    },
+  });
+
+  // -- DataView --
+  const estVue = (o) => { if (vueInfo(o, 0) !== 12) throw new TypeError('Receiver is not a DataView'); };
+  const bornes = (o) => { estVue(o); const n = vueInfo(o, 4); if (n < 0) throw new TypeError('DataView is detached or out of bounds'); return n; };
+  class DataView extends Base {
+    constructor(buffer) {
+      if (tamponInfo(buffer, 0) === undefined) throw new TypeError('First argument to DataView constructor must be an ArrayBuffer');
+      const debut = indexe(arguments[1]);
+      attache(buffer);
+      let total = taille(buffer);
+      if (debut > total) throw new RangeError('Start offset is outside the bounds of the buffer');
+      const l = arguments[2];
+      let n;
+      if (l === undefined) n = tamponInfo(buffer, 1) >= 0 ? undefined : total - debut;
+      else { n = indexe(l); if (debut + n > total) throw new RangeError('Invalid DataView length'); }
+      const proto = protoDe(new.target, DataView.prototype);
+      attache(buffer);
+      total = taille(buffer);
+      if (debut > total || n !== undefined && debut + n > total) throw new RangeError('Invalid DataView length');
+      return vue(proto, buffer, debut, n, 12);
+    }
+  }
+  detacherDeBase(DataView);
+  const PDV = DataView.prototype;
+  getters(PDV, {
+    get buffer() { estVue(this); return vueInfo(this, 1); },
+    get byteLength() { estVue(this); return plusGrand(vueInfo(this, 4), 0); },
+    get byteOffset() { estVue(this); return vueInfo(this, 4) < 0 ? 0 : vueInfo(this, 2); },
+  });
+  marque(PDV, 'DataView');
+  const lire = (o, index, petit, g) => {
+    estVue(o);
+    const i = indexe(index), le = !!petit, n = bornes(o);
+    if (i + OCTETS[g] > n) throw new RangeError('Offset is outside the bounds of the DataView');
+    return lireOct(vueInfo(o, 1), vueInfo(o, 2) + i, g, le);
+  };
+  const ecrire = (o, index, valeur, petit, g) => {
+    estVue(o);
+    if (tamponInfo(vueInfo(o, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
+    const i = indexe(index), v = contenu(valeur, g), le = !!petit, n = bornes(o);
+    if (i + OCTETS[g] > n) throw new RangeError('Offset is outside the bounds of the DataView');
+    ecrireOct(vueInfo(o, 1), vueInfo(o, 2) + i, g, le, v);
+  };
+  NOMS.forEach((nom, g) => {
+    if (g === 2) return;
+    const c = appliquer(String.prototype.slice, nom, [0, -5]), un = OCTETS[g] === 1;
+    const l = {
+      ['get' + c](byteOffset) { return lire(this, byteOffset, un || arguments[1], g); },
+      ['set' + c](byteOffset, value) { ecrire(this, byteOffset, value, un || arguments[2], g); },
+    };
+    mettre(PDV, l);
+  });
+
+  // -- Atomics --
+  const Atomics = {};
+  const atomique = (t, attente) => {
+    const g = vueInfo(t, 0);
+    if (g === undefined || g === 12) throw new TypeError('not a typed array');
+    if (vueInfo(t, 4) < 0) throw new TypeError('TypedArray is out of bounds');
+    if (attente ? g !== 5 && g !== 10 : g === 2 || g >= 7 && g <= 9) throw new TypeError('invalid typed array for Atomics');
+    return g;
+  };
+  const position = (t, index) => { const n = vueInfo(t, 4), i = indexe(index); if (i >= n) throw new RangeError('Invalid atomic access index'); return i; };
+  const entree = (t, index, ecrit) => {
+    const g = atomique(t);
+    if (ecrit && tamponInfo(vueInfo(t, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable');
+    return [g, position(t, index)];
+  };
+  const valeur = (v, g) => grand(g) ? enBig(64, v) : entierOuInfini(v);
+  const revalider = (t, i) => { const n = vueInfo(t, 4); if (n < 0) throw new TypeError('TypedArray is out of bounds'); if (i >= n) throw new RangeError('out of bounds'); };
+  const modifier = (t, index, v, op) => {
+    const [g, i] = entree(t, index, true), x = valeur(v, g);
+    revalider(t, i);
+    const avant = t[i];
+    t[i] = op(avant, x);
+    return avant;
+  };
+  // Attentes en cours dans ce seul agent : [tampon, octet, résoudre].
+  let attentes = [];
+  const peutAttendre = N.peutAttendre, dormir = N.dormir;
+  const attendre = (t, index, value, timeout, asynchrone) => {
+    const g = atomique(t, true), b = vueInfo(t, 1), partage = tamponInfo(b, 2) & PARTAGE;
+    if (!partage) throw new TypeError('Atomics.wait requires a SharedArrayBuffer');
+    const i = position(t, index), v = grand(g) ? enBig(64, value) : value | 0;
+    let q = +timeout;
+    q = q !== q ? Infinity : plusGrand(q, 0);
+    if (!asynchrone && !peutAttendre()) throw new TypeError('Atomics.wait cannot be called in this context');
+    const differe = t[i] !== v;
+    if (!asynchrone) { if (differe) return 'not-equal'; dormir(q); return 'timed-out'; }
+    if (differe) return { async: false, value: 'not-equal' };
+    if (q === 0) return { async: false, value: 'timed-out' };
+    const [p, resoudre] = N.promesse();
+    const a = [b, vueInfo(t, 2) + i * OCTETS[g], resoudre];
+    attentes[attentes.length] = a;
+    if (q !== Infinity) enFile(() => { const k = appliquer(chercherListe, attentes, [a]); if (k >= 0) { dormir(q); appliquer(retirerListe, attentes, [k, 1]); resoudre('timed-out'); } });
+    return { async: true, value: p };
+  };
+  mettre(Atomics, {
+    add(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a + b); },
+    and(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a & b); },
+    compareExchange(typedArray, index, expectedValue, replacementValue) {
+      const [g, i] = entree(typedArray, index, true), a = valeur(expectedValue, g), r = valeur(replacementValue, g);
+      revalider(typedArray, i);
+      const avant = typedArray[i];
+      // Comparaison sur les octets : la valeur attendue est d'abord ramenée au type des éléments.
+      const t = meme(typedArray, 1);
+      t[0] = a;
+      if (avant === t[0]) typedArray[i] = r;
+      return avant;
+    },
+    exchange(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => b); },
+    isLockFree(size) { const n = entierOuInfini(size); return n === 1 || n === 2 || n === 4 || n === 8; },
+    load(typedArray, index) { const [, i] = entree(typedArray, index, false); revalider(typedArray, i); return typedArray[i]; },
+    notify(typedArray, index, count) {
+      atomique(typedArray, true);
+      const i = position(typedArray, index);
+      let c = count === undefined ? Infinity : plusGrand(entierOuInfini(count), 0);
+      const b = vueInfo(typedArray, 1);
+      if (!(tamponInfo(b, 2) & PARTAGE)) return 0;
+      const o = vueInfo(typedArray, 2) + i * OCTETS[vueInfo(typedArray, 0)], reste = [];
+      let n = 0;
+      for (const a of attentes) if (n < c && a[0] === b && a[1] === o) { n++; a[2]('ok'); } else reste[reste.length] = a;
+      attentes = reste;
+      return n;
+    },
+    or(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a | b); },
+    pause() { const n = arguments[0]; if (n !== undefined) { if (typeof n !== 'number' || tronquer(n) !== n) throw new TypeError('iterationNumber must be an integer'); if (n < 0) throw new RangeError('iterationNumber must be positive'); } },
+    store(typedArray, index, value) {
+      const [g, i] = entree(typedArray, index, true), v = grand(g) ? enBig(64, value) : entierOuInfini(value);
+      const rendu = grand(g) ? (typeof value === 'bigint' ? value : BigInt(value)) : v;
+      revalider(typedArray, i);
+      typedArray[i] = v;
+      return rendu;
+    },
+    sub(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a - b); },
+    wait(typedArray, index, value, timeout) { return attendre(typedArray, index, value, timeout, false); },
+    waitAsync(typedArray, index, value, timeout) { return attendre(typedArray, index, value, timeout, true); },
+    xor(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a ^ b); },
+  });
+  marque(Atomics, 'Atomics');
+
+  mettre(global, { Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, SharedArrayBuffer, DataView, Atomics, ...types });
 
   // ---- `length` des fonctions de base, là où celle qui découle de leur écriture n'est pas la bonne ----
   for (const [n, liste] of [
@@ -325,23 +978,18 @@
     [0, 'String.prototype.toLocaleUpperCase String.prototype.toLocaleLowerCase String.prototype.toString String.prototype.valueOf String.prototype.trim'],
     [0, 'String.prototype.trimStart String.prototype.trimEnd String.prototype.normalize Math.random Date.now RegExp.prototype.toString RegExp.prototype.source:get'],
     [0, 'RegExp.prototype.flags:get Error.prototype.toString Map Map.prototype.clear Map.prototype.size:get Set Set.prototype.clear Set.prototype.size:get WeakMap'],
-    [0, 'WeakSet ArrayBuffer.prototype.transfer ArrayBuffer.prototype.transferToFixedLength BigInt.prototype.toString BigInt.prototype.valueOf Int8Array.__proto__'],
+    [0, 'WeakSet BigInt.prototype.toString BigInt.prototype.valueOf'],
     [1, 'Array.prototype.flatMap Array.prototype.findLast Array.prototype.findLastIndex Date.prototype.setDate Date.prototype.setUTCDate Date.prototype.setMilliseconds'],
-    [1, 'Date.prototype.setUTCMilliseconds Date.prototype.toJSON FinalizationRegistry FinalizationRegistry.prototype.unregister DataView.prototype.getBigInt64'],
-    [1, 'DataView.prototype.getBigUint64 DataView.prototype.getInt8 DataView.prototype.getUint8 DataView.prototype.getInt16 DataView.prototype.getUint16'],
-    [1, 'DataView.prototype.getInt32 DataView.prototype.getUint32 DataView.prototype.getFloat32 DataView.prototype.getFloat64 Int8Array.__proto__.prototype.map'],
-    [1, 'Int8Array.__proto__.prototype.filter Int8Array.__proto__.from'],
+    [1, 'Date.prototype.setUTCMilliseconds Date.prototype.toJSON FinalizationRegistry FinalizationRegistry.prototype.unregister'],
     [2, 'Object.is Object.assign Object.create Object.getOwnPropertyDescriptor Object.setPrototypeOf Object.hasOwn Array.prototype.slice Array.prototype.splice'],
     [2, 'Array.prototype.copyWithin Array.prototype.toSpliced Number.parseInt String.prototype.slice String.prototype.split String.prototype.substring'],
     [2, 'String.prototype.substr String.prototype.replace String.prototype.replaceAll Math.max Math.min Math.atan2 Math.pow Math.hypot Math.imul JSON.parse'],
     [2, 'Reflect.construct Reflect.has Reflect.get Reflect.deleteProperty Reflect.setPrototypeOf Reflect.getOwnPropertyDescriptor Date.prototype.setMonth'],
     [2, 'Date.prototype.setUTCMonth Date.prototype.setSeconds Date.prototype.setUTCSeconds RegExp RegExp.prototype.compile Error.captureStackTrace AggregateError'],
-    [2, 'Map.prototype.set FinalizationRegistry.prototype.register Promise.prototype.then Proxy DataView.prototype.setBigInt64 DataView.prototype.setBigUint64'],
-    [2, 'DataView.prototype.setInt8 DataView.prototype.setUint8 DataView.prototype.setInt16 DataView.prototype.setUint16 DataView.prototype.setInt32'],
-    [2, 'DataView.prototype.setUint32 DataView.prototype.setFloat32 DataView.prototype.setFloat64 BigInt.asIntN BigInt.asUintN'],
+    [2, 'Map.prototype.set FinalizationRegistry.prototype.register Promise.prototype.then Proxy'],
+    [2, 'BigInt.asIntN BigInt.asUintN'],
     [3, 'Object.defineProperty JSON.stringify Reflect.apply Reflect.set Reflect.defineProperty Date.prototype.setFullYear Date.prototype.setUTCFullYear'],
-    [3, 'Date.prototype.setMinutes Date.prototype.setUTCMinutes Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array'],
-    [3, 'Float64Array BigInt64Array BigUint64Array'],
+    [3, 'Date.prototype.setMinutes Date.prototype.setUTCMinutes'],
     [4, 'Date.prototype.setHours Date.prototype.setUTCHours'],
     [7, 'Date Date.UTC'],
   ]) for (const chemin of liste.split(' ')) {

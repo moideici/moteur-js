@@ -1008,6 +1008,7 @@ const MA: Sur = Dans("Math");
 /// Réservé à `base.js`.
 const IN: Sur = Dans("__interne");
 use crate::objets as ob;
+use crate::vues as vu;
 /// L'ordre fait partie du format des images : ajouter à la fin, sinon changer leur numéro.
 pub static NATIFS: &[Natif] = &[
     n(Global, "print", print), n(Global, "__now", maintenant), n(Global, "Object", ob::ctor), n(Global, "Array", tab_ctor),
@@ -1068,7 +1069,28 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "faibleMettre", ob::faible_mettre), n(IN, "promesse", pr::p_neuve), n(IN, "resoudre", pr::p_resoudre), n(IN, "rejeter", pr::p_rejeter),
     n(IN, "de", pr::p_de), n(IN, "sym", ob::sym), n(IN, "date", da::champ), n(IN, "dateMettre", da::mettre), n(IN, "dateTexte", da::texte), n(IN, "revoquer", ob::revoquer),
     n(IN, "racine", ob::racine), n(IN, "octets", ob::octets), n(IN, "estPromesse", pr::p_est), n(IN, "iterable", ob::iter_js), n(IN, "coller", ob::coller),
+    n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher),
+    n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
+    n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
+    n(IN, "estConstructeur", est_constructeur), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
 ];
+fn est_constructeur(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let f = a(m, b, n, 0);
+    Ok(bool_v(m.constructeur(f)))
+}
+fn peut_attendre(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    Ok(bool_v(m.peut_attendre))
+}
+/// `Atomics.wait` sans autre agent pour réveiller : le temps passe, dans la limite de ce que l'hôte accorde.
+fn dormir(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let x = a(m, b, n, 0);
+    let mut d = std::time::Duration::from_secs_f64(m.num(x)?.min(1e7) / 1e3);
+    if let Some(e) = m.echeance {
+        d = d.min(e.saturating_duration_since(std::time::Instant::now()));
+    }
+    std::thread::sleep(d);
+    Ok(INDEF)
+}
 pub fn numero(nom: &str) -> u32 {
     NATIFS.iter().position(|x| x.nom == nom).unwrap() as u32
 }
