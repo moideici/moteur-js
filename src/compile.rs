@@ -80,6 +80,8 @@ struct Cadre<'a> {
     fleche: bool,
     /// Constructeur d'une classe dérivée.
     derive: bool,
+    /// Fonction trop longue pour des sauts sur 16 bits : chacun en passe par un saut sur 32 bits.
+    long: bool,
     /// Code d'`eval` : registre de la valeur rendue (la dernière instruction qui en a une).
     valeur: Option<Rg>,
 }
@@ -141,6 +143,9 @@ struct Comp<'a, 'g> {
     avecs: Vec<(String, Vec<Lieu>, Lieu)>,
     /// Eval direct : variables de l'appelant, par niveau de contexte et rang.
     externes: FxHashMap<String, (u16, u16)>,
+    /// Débuts des fonctions à compiler avec des sauts longs, et de celles qui viennent de le demander.
+    longues: Vec<u32>,
+    trop_longues: Vec<u32>,
 }
 
 /// Mémoire de l'arbre syntaxique, d'un bloc. Ses pages sont demandées en une fois au système : une par une,
@@ -169,6 +174,31 @@ pub fn compiler(src: &str, g: &mut dyn Globales, decalage: u32) -> E<Programme> 
     compiler_pour(src, g, decalage, None)
 }
 pub fn compiler_pour(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>) -> E<Programme> {
+    // Une fonction qui déborde des sauts courts est recompilée avec des sauts longs, elle seule.
+    let mut longues = vec![];
+    loop {
+        let (p, trop) = compiler_une(src, g, decalage, eval, &longues);
+        if trop.iter().all(|x| longues.contains(x)) {
+            return p;
+        }
+        longues.extend(trop);
+    }
+}
+fn compiler_une(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, longues: &[u32]) -> (E<Programme>, Vec<u32>) {
+    let mut trop = vec![];
+    let p = compiler_avec(src, g, decalage, eval, longues, &mut trop);
+    if p.as_ref().is_err_and(|e| e.ends_with(TROP_LONGUE)) {
+        trop.push(0);
+    }
+    (p, trop)
+}
+const TROP_LONGUE: &str = "fonction trop longue";
+/// Instructions qui sautent d'après leur dernier opérande.
+fn saute(op: Op) -> bool {
+    use Op::*;
+    matches!(op, SautV | SautF | SautNul | SautPasNul | SautRien | SautPasRien | SautIndef | SautPasIndef | SautLt | SautLe | SautGt | SautGe | SautPasLt | SautPasLe | SautPasGt | SautPasGe | SautSeg | SautSne | SautSegI | SautSneI | SautEg | SautNe | SautType | SautPasType | ClesSuite | IterSuite | IterAsyncSuite)
+}
+fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, longues: &[u32], trop: &mut Vec<u32>) -> E<Programme> {
     let al = arene(src.len());
     let r = oxc_parser::Parser::new(&al, src, SourceType::default().with_script(true)).parse();
     if let Some(e) = r.diagnostics.first() {
@@ -224,10 +254,11 @@ pub fn compiler_pour(src: &str, g: &mut dyn Globales, decalage: u32, eval: Optio
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default() };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![] };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
+    c.h().long = longues.contains(&0);
     for (nom, remonte, rang) in eval.iter().flat_map(|e| &e.externes) {
         c.externes.entry(nom.clone()).or_insert((niveaux - remonte, *rang));
     }
@@ -261,7 +292,9 @@ pub fn compiler_pour(src: &str, g: &mut dyn Globales, decalage: u32, eval: Optio
         let r = c.imm(None, INDEF);
         c.declarer(Some(racine), &[]);
         c.h().valeur = Some(r);
-        c.corps(&prog.body).map_err(|e| format!("non géré : {e}"))?;
+        let fait = c.corps(&prog.body);
+        trop.append(&mut c.trop_longues);
+        fait.map_err(|e| format!("non géré : {e}"))?;
         c.emet(Op::Rendre, r, 0, 0);
     }
     // Valeur du script : celle de sa dernière expression.
@@ -283,6 +316,7 @@ pub fn compiler_pour(src: &str, g: &mut dyn Globales, decalage: u32, eval: Optio
     c.emet(Op::RendreIndef, 0, 0, 0);
     let f = c.c.pop().unwrap().f;
     c.p.fonctions[0] = f;
+    trop.append(&mut c.trop_longues);
     Ok(c.p)
 }
 fn vide(nom: &str, source: (u32, u32)) -> Fonction {
@@ -391,7 +425,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, valeur: None });
+        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -405,6 +439,11 @@ impl<'a> Comp<'a, '_> {
     }
     fn emet(&mut self, op: Op, a: u16, b: u16, c: u16) -> usize {
         let h = self.h();
+        if h.long && saute(op) {
+            // Condition vraie : sur le saut long ; fausse : par-dessus lui.
+            h.f.ins.extend([ins(op, a, b, 1), ins32(Op::Saut, 0, 1), ins32(Op::Saut, 0, 0)]);
+            return h.f.ins.len() - 1;
+        }
         // Deux copies vers des registres voisins (arguments d'un appel) : une seule instruction.
         if op == Op::Copie && h.f.ins.len() > h.cible {
             let x = h.f.ins.last_mut().unwrap();
@@ -686,6 +725,9 @@ impl<'a> Comp<'a, '_> {
         self.chaines = chaines;
         let mut c = self.c.pop().unwrap();
         if let Err(e) = r {
+            if e == TROP_LONGUE {
+                self.trop_longues.push(span.start);
+            }
             self.p.non_geres.push(format!("{nom} : {e}"));
             let k = c.f.consts.len() as u32;
             c.f.consts.push(Constante::Texte(format!("non géré : {e}")));
@@ -1080,7 +1122,7 @@ impl<'a> Comp<'a, '_> {
                 let o = self.declarer(s.scope_id.get(), &[]);
                 let mut l = vec![];
                 let constant = |e: &Expression| immediat(e).is_some() || est_indef(e) || matches!(e, Expression::NullLiteral(_) | Expression::StringLiteral(_));
-                let aiguille = (s.cases.len() > 3 && s.cases.iter().all(|c| c.test.as_ref().is_none_or(constant))).then(|| self.emet(Op::Aiguille, v, 0, 0));
+                let aiguille = (!self.h().long && s.cases.len() > 3 && s.cases.iter().all(|c| c.test.as_ref().is_none_or(constant))).then(|| self.emet(Op::Aiguille, v, 0, 0));
                 for c in &s.cases {
                     if let Some(t) = &c.test {
                         let sauve = self.h().libre;

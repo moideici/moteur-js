@@ -122,3 +122,12 @@ fn beaucoup_de_proprietes() {
     assert_eq!(lancer(&[&f]).0, "24950000 24950000 500\n");
     assert_eq!(lancer(&["--torture", &f]).0, "24950000 24950000 500\n");
 }
+
+/// Un bloc de plus de 32 000 instructions : la fonction est recompilée avec des sauts longs.
+#[test]
+fn sauts_longs() {
+    let bloc: String = (0..12000).map(|i| format!("o.p{k} = (o.p{k} || 0) + 1; t += o.p{k};\n", k = i % 500)).collect();
+    let s = format!("var o = {{}}, t = 0; function f(x) {{ if (x) {{\n{bloc} }} for (var i = 0; i < 3; i++) {{ if (i) continue;\n{bloc} }} return t }} f(1); if (t) {{\n{bloc} }} print(t);");
+    let f = temp("long.js", &s);
+    assert_eq!(lancer(&[&f]).0, "1314000\n");
+}
