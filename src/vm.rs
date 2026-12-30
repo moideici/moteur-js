@@ -188,6 +188,8 @@ pub struct Vm {
     pub alea: u64,
     /// La dernière erreur d'écriture est un refus, muet hors du mode strict.
     pub refus: bool,
+    /// L'`eval` natif sur le point d'être appelé est un eval direct.
+    pub(crate) eval_direct: bool,
     pub hote: Option<std::rc::Rc<dyn Hote>>,
     /// Où reprendre après le chemin rapide : instruction et contexte.
     sortie: (*const u64, V),
@@ -264,7 +266,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -1779,10 +1781,26 @@ impl Vm {
     }
     /// Exécute un texte pendant qu'une fonction native tourne (`eval`, `Function`).
     pub fn evaluer(&mut self, src: &str) -> Res {
+        let g = self.rac[rac::GLOBJ];
+        self.evaluer_avec(src, g)
+    }
+    /// Comme `evaluer`, avec le `this` du code évalué (celui de l'appelant pour un eval direct).
+    pub(crate) fn evaluer_avec(&mut self, src: &str, ceci: V) -> Res {
         let d = self.placer(src);
         let p = compile::compiler(src, self, d).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
         let f = self.installer(&p);
-        self.appeler(f, INDEF, &[])
+        self.appeler(f, ceci, &[])
+    }
+    fn est_eval(&self, f: V) -> bool {
+        if !self.t.est(f, k::FON) {
+            return false;
+        }
+        let code = self.t.l(f, 3);
+        est_ent(code) && (val_ent(code) as u32) < HOTES && natif::NATIFS[val_ent(code) as usize].nom == "eval"
+    }
+    /// L'appelant du natif en cours est-il du code strict ?
+    pub(crate) fn appelant_strict(&self) -> bool {
+        self.cadres.last().is_some_and(|c| val_ent(self.t.l(c.code, 5)) as u32 & F_LAXE == 0)
     }
     pub fn executer(&mut self, src: &str) -> Result<V, String> {
         let d = self.placer(src);
@@ -1801,7 +1819,8 @@ impl Vm {
         self.non_geres.extend(p.non_geres.iter().cloned());
         let f = self.installer(&p);
         self.pw(0, f);
-        self.pw(1, INDEF);
+        // Au premier niveau, même en mode strict, `this` est l'objet global.
+        self.pw(1, self.rac[rac::GLOBJ]);
         self.lancer(0, 0)
     }
     /// Appelle une fonction globale sans argument.
@@ -2754,10 +2773,15 @@ impl Vm {
                     let (o, f) = (g!(bb), g!(c));
                     s!(a, bool_v(ou!(objets::instance_de(self, o, f))));
                 }
-                op @ (Op::Appel | Op::AppelNu | Op::Construire) => {
+                op @ (Op::Appel | Op::AppelNu | Op::Construire | Op::EvalDirect) => {
                     decoder!(a, bb, c);
                     if op == Op::AppelNu {
                         s!(bb + 1, INDEF);
+                    } else if op == Op::EvalDirect {
+                        // Le drapeau n'est levé que pour l'eval d'origine, qui le consomme aussitôt.
+                        self.eval_direct = self.est_eval(g!(bb));
+                        let ceci = if self.eval_direct { g!(0) } else { INDEF };
+                        s!(bb + 1, ceci);
                     }
                     ranger!();
                     if self.t.haut > self.t.limite {

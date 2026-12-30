@@ -97,3 +97,15 @@ fn erreurs_sans_plantage() {
         assert!(!ok && r.contains(m), "{s} → {r}");
     }
 }
+
+/// Au premier niveau et par eval indirect, même stricts, `this` est l'objet global ; l'eval direct garde celui de l'appelant.
+#[test]
+fn this_strict() {
+    let s = r#""use strict";
+const G = globalThis, q = x => x === G ? 'g' : x === undefined ? 'u' : typeof x, o = { m() { return eval('this') === o; } };
+throw [q(this), q((0, eval)('"use strict";this')), q(G.eval('this')), q(eval('this')), q((() => this)()),
+    q(function () { return this; }()), q(function () { return eval('this'); }()), q(function () { return eval('(function () { return this; })()'); }()),
+    q(function () { return (0, eval)('this'); }()), q(Function('"use strict";return this')()), q(Function('return this')()), o.m(), eval(42)].join(' ')"#;
+    let (r, _) = lancer(&[&temp("this.js", s)]);
+    assert!(r.contains("g g g g g u u u g u g true 42"), "{r}");
+}

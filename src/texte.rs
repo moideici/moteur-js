@@ -630,12 +630,21 @@ pub fn unescape(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 
 // ---- code ----
 pub fn eval(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let direct = std::mem::take(&mut m.eval_direct);
     let v = a(m, b, n, 0);
     if !m.t.est_texte(v) {
         return Ok(v);
     }
-    let s = m.rust(v);
-    m.evaluer(&s)
+    let mut s = m.rust(v);
+    if !direct {
+        return m.evaluer(&s);
+    }
+    // Un eval direct hérite du mode strict de son appelant.
+    if m.appelant_strict() {
+        s.insert_str(0, "\"use strict\";");
+    }
+    let ceci = m.pl(b);
+    m.evaluer_avec(&s, ceci)
 }
 pub fn fonction(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let mut l = vec![];

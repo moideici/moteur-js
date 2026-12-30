@@ -181,6 +181,8 @@ pub enum Op {
     /// `switch` sur r[a] à cas constants, dont les tests occupent les c instructions suivantes : le chemin
     /// rapide retient la branche de chaque valeur ; sans lui, on passe aux tests.
     Aiguille,
+    /// Comme `Appel`, pour `eval(…)` écrit tel quel : l'eval d'origine y reçoit le `this` de l'appelant.
+    EvalDirect,
 }
 #[inline(always)]
 pub fn ins(op: Op, a: u16, b: u16, c: u16) -> u64 {

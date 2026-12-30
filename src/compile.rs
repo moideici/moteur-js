@@ -2086,7 +2086,10 @@ impl<'a> Comp<'a, '_> {
             self.emet(Op::AppelEtale, base, d, 0);
         } else {
             self.arguments(&c.arguments)?;
-            self.emet(if nu { Op::AppelNu } else { Op::Appel }, d, base, c.arguments.len() as u16);
+            // `eval(…)` sur le nom global : eval direct, si c'est bien l'eval d'origine à l'exécution.
+            let direct = !c.optional && self.avec.is_empty() && matches!(cal, Expression::Identifier(i) if i.name == "eval" && i.reference_id.get().is_none_or(|r| self.sc.get_reference(r).symbol_id().is_none()));
+            let op = if direct { Op::EvalDirect } else if nu { Op::AppelNu } else { Op::Appel };
+            self.emet(op, d, base, c.arguments.len() as u16);
         }
         self.h().libre = sauve;
         Ok(d)
