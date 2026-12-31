@@ -131,6 +131,30 @@ fn dans(sc: &Scoping, mut s: ScopeId, bloc: ScopeId) -> bool {
         }
     }
 }
+/// Déplace une liaison vers un bloc : les usages hors de lui cherchent plus haut.
+fn deplacer<'a>(sc: &mut Scoping, symbole: SymbolId, nom: Ident<'a>, vers: ScopeId) {
+    let depuis = sc.symbol_scope_id(symbole);
+    let usages: Vec<_> = sc.get_resolved_reference_ids(symbole).to_vec();
+    sc.remove_binding(depuis, nom);
+    sc.add_binding(vers, nom, symbole);
+    sc.set_symbol_scope_id(symbole, vers);
+    for x in usages {
+        if dans(sc, sc.get_reference(x).scope_id(), vers) {
+            continue;
+        }
+        sc.delete_resolved_reference(symbole, x);
+        match sc.find_binding(sc.get_reference(x).scope_id(), nom) {
+            Some(v) => {
+                sc.get_reference_mut(x).set_symbol_id(v);
+                sc.add_resolved_reference(v, x);
+            }
+            None => {
+                sc.get_reference_mut(x).clear_symbol_id();
+                sc.add_root_unresolved_reference(nom, x);
+            }
+        }
+    }
+}
 /// Une déclaration `let` empêche-t-elle d'écrire `var nom` dans `bloc` ?
 fn interdit(sc: &Scoping, motifs: &FxHashSet<SymbolId>, depuis: ScopeId, var: ScopeId, nom: Ident) -> bool {
     let mut s = Some(depuis);
@@ -211,6 +235,16 @@ pub fn retablir<'a>(prog: &'a Program<'a>, sc: &mut Scoping) -> FxHashMap<u32, S
         });
         if let Some(c) = cible {
             sortie.insert(f.span.start, c);
+        }
+        let seule = clause && cible.is_none() && !r.hautes.contains(&symbole) && !r.parametres.contains(&symbole) && !lexical;
+        if let (true, Some(dedans)) = (seule, f.scope_id.get()) {
+            if sc.symbol_scope_id(symbole) == var {
+                deplacer(sc, symbole, nom, dedans);
+            }
+        }
+        // Un `let` de même nom qu'`oxc` a hissé avec la fonction de la clause retourne dans son bloc.
+        if lexical && bloc != var && sc.symbol_scope_id(symbole) == var {
+            deplacer(sc, symbole, nom, bloc);
         }
         // Les usages hors du bloc désignaient la fonction : ils vont à la variable, ou à ce qui reste.
         if clause || !(montee || liaison != symbole) {

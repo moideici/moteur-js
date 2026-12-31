@@ -913,6 +913,22 @@
     const { toTemporalInstant } = { toTemporalInstant() { return charger()[1].call(this); } };
     Object.defineProperty(Date.prototype, 'toTemporalInstant', { value: toTemporalInstant, writable: true, enumerable: false, configurable: true });
   }
+  // `Intl` et méthodes « locales » : code et données lus au premier besoin. Le pont du navigateur
+  // les redéfinit avec la langue de la page.
+  {
+    let charge;
+    const charger = () => charge || (charge = N.intl()({ tard: N.intlTard, fus: N.intlFus, fusici: N.intlIci }, { langue: () => 'en-US' }, undefined, globalThis));
+    const poser = (v) => Object.defineProperty(globalThis, 'Intl', { value: v, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, 'Intl', { configurable: true, enumerable: false, get() { const v = charger().Intl; poser(v); return v; }, set(v) { poser(v); } });
+    const mettreLocale = (P, k, f) => Object.defineProperty(P, k, { value: f, writable: true, enumerable: false, configurable: true });
+    const nombre = Number.prototype.valueOf, grand = BigInt.prototype.valueOf, instant = Date.prototype.getTime;
+    mettreLocale(Number.prototype, 'toLocaleString', { toLocaleString() { const x = nombre.call(this); return charger().nombre(x, arguments[0], arguments[1]); } }.toLocaleString);
+    mettreLocale(BigInt.prototype, 'toLocaleString', { toLocaleString() { const x = grand.call(this); return charger().nombre(x, arguments[0], arguments[1]); } }.toLocaleString);
+    for (const [k, a, b] of [['toLocaleString', 'any', 'all'], ['toLocaleDateString', 'date', 'date'], ['toLocaleTimeString', 'time', 'time']]) mettreLocale(Date.prototype, k, { [k]() { return charger().date(instant.call(this), arguments[0], arguments[1], a, b); } }[k]);
+    const texte = (x) => { if (x === null || x === undefined) throw new TypeError('String.prototype method called on null or undefined'); return `${x}`; };
+    mettreLocale(String.prototype, 'localeCompare', { localeCompare(x) { const a = texte(this), b = `${x}`; return charger().comparer(a, b, arguments[1], arguments[2]); } }.localeCompare);
+    for (const [k, haut, simple] of [['toLocaleUpperCase', true, String.prototype.toUpperCase], ['toLocaleLowerCase', false, String.prototype.toLowerCase]]) mettreLocale(String.prototype, k, { [k]() { return arguments[0] === undefined ? simple.call(texte(this)) : charger().casse(texte(this), arguments[0], haut); } }[k]);
+  }
   for (const C of [Map, Set]) N.nommer(Object.getOwnPropertyDescriptor(C.prototype, 'size').get, 'get size');
   // ---- expressions régulières (les méthodes de `String` font ce travail elles-mêmes tant que rien n'est changé) ----
   {

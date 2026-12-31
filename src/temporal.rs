@@ -207,3 +207,28 @@ pub fn decalage(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 pub fn charger(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     m.evaluer(include_str!("temporal.js"))
 }
+
+/// `Intl` : la fonction qui le construit, écrite en JavaScript, partagée avec le pont du navigateur.
+pub fn intl(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    m.evaluer(concat!("(function(N,O,CLE,G){", include_str!("intl.js"), "\n})"))
+}
+
+/// Données d'une langue, décompressées à la demande.
+pub fn intl_tard(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let v = a(m, b, n, 0);
+    let s = m.rust(v);
+    let d = crate::fuseaux::langue(s.strip_prefix("intl/").unwrap_or(&s));
+    Ok(m.t.texte(&d))
+}
+
+/// Décalage d'un fuseau, plus une demie à l'heure d'été ; `NaN` si inconnu.
+pub fn intl_fus(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (v, t) = (a(m, b, n, 0), a(m, b, n, 1));
+    let s = m.rust(v);
+    let t = m.num(t)?;
+    Ok(m.t.nombre(crate::fuseaux::decalage(&s, t)))
+}
+
+pub fn intl_ici(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    Ok(m.t.texte(&crate::fuseaux::ici()))
+}

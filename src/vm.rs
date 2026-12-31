@@ -178,6 +178,8 @@ pub struct Vm {
     pub rac: Vec<V>,
     pub noms: Vec<String>,
     index: FxHashMap<String, u32>,
+    /// Rangs des variables globales non configurables (`var` et fonctions d'un script).
+    pub globales_fixes: rustc_hash::FxHashSet<u32>,
     /// (forme, clé) → case, pour les accès sans cache propre ; vidé à chaque ramassage.
     mega: Vec<(u32, u32, u32)>,
     /// (forme, clé, mot, porteur, époque) des lectures que leur propre cache ne retient pas, et (instruction,
@@ -300,7 +302,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), globales_fixes: Default::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -730,10 +732,14 @@ impl Vm {
         Some(self.lire_case(o, self.lignes(f), c & CASE))
     }
     pub fn definir(&mut self, o: R, cle: R, v: V, dr: u32) {
-        if self.t.l(o, 0) & GLOBAL != 0 && dr & ACCES == 0 && self.t.sorte(cle) != k::SYM {
+        if self.t.l(o, 0) & GLOBAL != 0 && dr & ACCES == 0 && self.t.sorte(cle) != k::SYM && self.case(self.t.l(o, 1), cle).is_none() {
             let n = self.rust(cle);
             return self.global(&n, v);
         }
+        self.sur_objet(o, cle, v, dr)
+    }
+    /// Propriété écrite dans la forme de l'objet, `globalThis` compris.
+    fn sur_objet(&mut self, o: R, cle: R, v: V, dr: u32) {
         let f = self.t.l(o, 1);
         let l = self.lignes(f);
         if let Some(c) = self.chercher(f, cle) {
@@ -767,7 +773,10 @@ impl Vm {
     /// `Object.defineProperty` : `v` est la valeur, ou la paire d'un accesseur ; `dr` les drapeaux complets.
     pub fn redefinir(&mut self, o: R, cle: R, v: V, dr: u32) {
         let f = self.t.l(o, 1);
-        let Some(c) = self.chercher(f, cle) else { return self.definir(o, cle, v, dr) };
+        let Some(c) = self.chercher(f, cle) else {
+            // Une globale aux attributs particuliers est gardée avec eux.
+            return if dr != 0 && self.t.l(o, 0) & GLOBAL != 0 { self.sur_objet(o, cle, v, dr) } else { self.definir(o, cle, v, dr) };
+        };
         if self.t.l(o, 0) & PROTO != 0 {
             self.epoque_proto += 1;
         }
@@ -901,6 +910,9 @@ impl Vm {
         if self.t.l(o, 0) & GLOBAL != 0 && self.t.sorte(cle) != k::SYM {
             let n = self.rust(cle);
             if let Some(&i) = self.index.get(&n) {
+                if self.globales_fixes.contains(&i) && self.t.l(self.rac[rac::GLOB], 2 + i as usize) != TROU {
+                    return false;
+                }
                 self.t.e(self.rac[rac::GLOB], 2 + i as usize, TROU);
             }
         }
@@ -4060,9 +4072,24 @@ impl Vm {
                 }
                 Op::GlobalVar => {
                     decoder!(a, bb, c);
-                    let n = 2 + (i >> 32) as usize;
-                    if self.t.l(self.rac[rac::GLOB], n) == TROU {
-                        self.t.e(self.rac[rac::GLOB], n, INDEF);
+                    let n = (i >> 32) as u32;
+                    if self.t.l(self.rac[rac::GLOB], 2 + n as usize) == TROU {
+                        // Un accesseur ou une propriété à attributs particuliers reste en place.
+                        let nom = self.noms[n as usize].clone();
+                        let (cle, g) = (self.nom(&nom), self.rac[rac::GLOBJ]);
+                        // Une fonction déclarée reprend une propriété configurable en propriété ordinaire.
+                        let reprise = a & 2 != 0 && self.case(self.t.l(g, 1), cle).is_some_and(|c| c & FIXE == 0);
+                        if reprise {
+                            self.supprimer(g, cle);
+                        }
+                        if reprise || self.propre(g, cle).is_none() {
+                            self.t.e(self.rac[rac::GLOB], 2 + n as usize, INDEF);
+                        } else {
+                            continue;
+                        }
+                    }
+                    if a & 1 != 0 {
+                        self.globales_fixes.insert(n);
                     }
                 }
                 Op::ConstErreur => {

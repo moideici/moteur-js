@@ -246,7 +246,17 @@ pub fn descripteur(m: &mut Vm, o: V, c: R) -> Rs<Option<(V, u32)>> {
                 k::FON if c == m.rac[rac::A_PROTOTYPE] => CACHEE | FIXE | if est_ref(m.t.l(o, 3)) && val_ent(m.t.l(m.t.l(o, 3), 5)) as u32 & F_CLASSE != 0 { LECTURE } else { 0 },
                 k::FON if c == m.rac[rac::A_CALLER] || c == m.rac[rac::A_ARGUMENTS] => CACHEE | LECTURE | FIXE,
                 k::FON => CACHEE | LECTURE,
-                _ if m.t.l(o, 0) & GLOBAL != 0 && { let n = m.rust(c); m.index(&n) < val_ent(m.rac[rac::N_BASE]) as u32 } => CACHEE,
+                _ if m.t.l(o, 0) & GLOBAL != 0 => {
+                    let n = m.rust(c);
+                    let i = m.index(&n);
+                    if i < val_ent(m.rac[rac::N_BASE]) as u32 {
+                        CACHEE
+                    } else if m.globales_fixes.contains(&i) {
+                        FIXE
+                    } else {
+                        0
+                    }
+                }
                 _ => 0,
             };
             Some((v, dr))
@@ -461,7 +471,8 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
             }
         }
         _ => {
-            if m.t.l(o, 0) & GLOBAL != 0 && dr & ACCES != 0 && m.t.sorte(c) != k::SYM {
+            // Globale en accesseur ou à attributs particuliers : propriété de l'objet global.
+            if m.t.l(o, 0) & GLOBAL != 0 && m.t.sorte(c) != k::SYM && (dr != 0 || m.case(m.t.l(o, 1), c).is_some()) {
                 let n = m.rust(c);
                 let i = m.index(&n);
                 m.t.e(m.rac[rac::GLOB], 2 + i as usize, TROU);

@@ -1152,7 +1152,7 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
     n(IN, "pile", pile),
     // Temporal.
-    n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
+    n(IN, "intl", crate::temporal::intl), n(IN, "intlTard", crate::temporal::intl_tard), n(IN, "intlFus", crate::temporal::intl_fus), n(IN, "intlIci", crate::temporal::intl_ici), n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
     // Modules.
     n(IN, "modImporter", md::importer), n(IN, "modCompiler", md::compiler), n(IN, "modCase", md::case), n(IN, "modCellule", md::cellule), n(IN, "modLiens", md::liens),
     n(IN, "modLire", md::lire), n(IN, "modEcrire", md::ecrire), n(IN, "modPuis", md::puis), n(IN, "modDisque", md::disque), n(IN, "modFichier", md::fichier),

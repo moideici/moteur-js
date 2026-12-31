@@ -5,6 +5,7 @@ pub mod vues;
 pub mod code;
 mod annexe;
 mod temporal;
+pub mod fuseaux;
 pub mod compile;
 pub mod vm;
 pub mod dates;

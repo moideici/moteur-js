@@ -399,6 +399,11 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
     // Celles d'un eval strict sont à lui ; ses `let` et ses classes, toujours.
     let strict = sc.scope_flags(racine).is_strict_mode();
     let prive = eval.is_some() && strict;
+    // Fonctions déclarées au premier niveau : elles reprennent la propriété globale.
+    let hautes: FxHashSet<SymbolId> = prog.body.iter().filter_map(|s| match s {
+        Statement::FunctionDeclaration(f) => f.id.as_ref().and_then(|i| i.symbol_id.get()),
+        _ => None,
+    }).collect();
     for sy in sc.symbol_ids() {
         if sc.symbol_scope_id(sy) == racine && !prive {
             if eval.is_some() && sc.symbol_flags(sy).is_block_scoped() {
@@ -431,7 +436,8 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             let i = c.g.index(sc.symbol_name(sy));
             c.lieux.insert(sy, Lieu::Global(i));
             if !sc.symbol_flags(sy).is_block_scoped() {
-                c.emet32(Op::GlobalVar, 0, i);
+                // Déclarée par un script : non configurable. Par un `eval` : effaçable.
+                c.emet32(Op::GlobalVar, u16::from(eval.is_none()) | if hautes.contains(&sy) { 2 } else { 0 }, i);
             }
         }
     }
