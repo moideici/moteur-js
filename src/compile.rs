@@ -128,6 +128,9 @@ struct Cadre<'a> {
     noms_params: Vec<String>,
     /// Où les fléchées lisent `new.target`.
     nouv_cible: Option<Lieu>,
+    /// Constructeur dérivé dont une fléchée lit `this` ou appelle `super()` : la liaison de `this` et
+    /// la fonction vivent dans un contexte, que les fléchées partagent.
+    ceci: Option<(Lieu, Lieu)>,
     /// Fonction trop longue pour des sauts sur 16 bits : chacun en passe par un saut sur 32 bits.
     long: bool,
     /// Code d'`eval` : registre de la valeur rendue (la dernière instruction qui en a une).
@@ -712,7 +715,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], ressource: 0, f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, noms_params: vec![], nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
+        self.c.push(Cadre { finals: vec![], ressource: 0, f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, noms_params: vec![], nouv_cible: None, ceci: None, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -1039,6 +1042,14 @@ impl<'a> Comp<'a, '_> {
         if !self.sc.scope_flags(scope).is_strict_mode() {
             self.h().f.drapeaux |= F_LAXE;
         }
+        if ceci.is_some() {
+            let n = self.c.len();
+            let (v, nt) = (self.c[n - 2].ceci, self.c[n - 2].nouv_cible);
+            self.h().ceci = v;
+            if v.is_some() {
+                self.h().nouv_cible = nt;
+            }
+        }
         let r = if n > 250 { Err("trop de paramètres".into()) } else { self.corps_fonction(scope, params, corps, expr, propre, champs) };
         self.chaines = chaines;
         let mut c = self.c.pop().unwrap();
@@ -1065,7 +1076,7 @@ impl<'a> Comp<'a, '_> {
     }
     fn corps_fonction(&mut self, scope: ScopeId, params: &'a FormalParameters<'a>, corps: &'a [Statement<'a>], expr: Option<&'a Expression<'a>>, propre: Option<SymbolId>, champs: bool) -> E {
         /// `arguments` : lu directement, lu depuis une fléchée.
-        struct Args(bool, bool, u32, bool);
+        struct Args(bool, bool, u32, bool, bool);
         impl<'a> Visit<'a> for Args {
             fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
                 if i.name == "arguments" {
@@ -1081,6 +1092,12 @@ impl<'a> Comp<'a, '_> {
             fn visit_new_target(&mut self, _: &oxc_ast::ast::NewTarget) {
                 self.3 |= self.2 > 0;
             }
+            fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
+                self.4 |= self.2 > 0;
+            }
+            fn visit_super(&mut self, _: &oxc_ast::ast::Super) {
+                self.4 |= self.2 > 0;
+            }
             fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
             fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
                 self.2 += 1;
@@ -1092,13 +1109,23 @@ impl<'a> Comp<'a, '_> {
         let mut args = None;
         let mut partage = false;
         if !fleche {
-            let mut va = Args(false, false, 0, false);
+            let mut va = Args(false, false, 0, false, false);
             corps.iter().for_each(|s| va.visit_statement(s));
             va.visit_formal_parameters(params);
             if let Some(e) = expr {
                 va.visit_expression(e);
             }
-            if va.3 {
+            if va.4 && self.h().derive {
+                self.emet32(Op::OuvrirCtx, 0, 2);
+                self.h().ctx += 1;
+                let (t, f) = (Lieu::Ctx(self.h().ctx, 0), Lieu::Ctx(self.h().ctx, 1));
+                let r = self.imm(None, TROU);
+                self.ecrire(t, r);
+                self.emet(Op::CeCadre, r, 0, 0);
+                self.ecrire(f, r);
+                self.h().ceci = Some((t, f));
+            }
+            if va.3 || va.4 && self.h().derive {
                 // Une fléchée lit le `new.target` d'ici : il vit dans un contexte.
                 let r = self.reg();
                 self.emet(Op::NouvCible, r, 0, 0);
@@ -1266,6 +1293,9 @@ impl<'a> Comp<'a, '_> {
         Ok(())
     }
     fn rendre(&mut self, r: Option<Rg>) {
+        if let (Some((t, _)), false) = (self.h().ceci, self.h().fleche) {
+            self.lire(t, Some(0));
+        }
         let op = match (self.h().gen, self.h().asy) {
             (true, _) => Op::GenRendre,
             (_, true) => Op::AsyncRendre,
@@ -2381,6 +2411,15 @@ impl<'a> Comp<'a, '_> {
         Ok(())
     }
     /// Affectation à une variable ; une constante lève.
+    /// Le registre où calculer directement la nouvelle valeur ; aucun si l'écriture est refusée
+    /// (`const`, nom d'une expression de fonction) : la liaison resterait modifiée.
+    fn registre_de(&self, i: &IdentifierReference, l: Lieu) -> Option<Rg> {
+        let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
+        match l {
+            Lieu::Reg(r) if !s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable() || self.soi.contains(&s)) => Some(r),
+            _ => None,
+        }
+    }
     fn affecter_nom(&mut self, i: &IdentifierReference, l: Lieu, r: Rg) {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
         if matches!(l, Lieu::Import(..)) || s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
@@ -2910,7 +2949,7 @@ impl<'a> Comp<'a, '_> {
                     avant = self.reg();
                     self.emet(Op::Numerique, avant, r, 0);
                 }
-                let d = if let Lieu::Reg(r) = l { r } else { self.reg() };
+                let d = match self.registre_de(i, l) { Some(r) => r, None => self.reg() };
                 self.emet(Op::Inc, d, if prefixe { r } else { avant }, n);
                 self.affecter_nom(i, l, d);
                 Ok(if prefixe { d } else { avant })
@@ -2939,6 +2978,7 @@ impl<'a> Comp<'a, '_> {
     }
     fn membre(&mut self, m: &'a MemberExpression<'a>) -> E<(Rg, Cle)> {
         if matches!(m.object(), Expression::Super(_)) {
+            self.ceci_lie(None);
             let k = match m {
                 MemberExpression::StaticMemberExpression(s) => self.texte(None, &s.property.name),
                 MemberExpression::ComputedMemberExpression(c) => self.expr(&c.expression)?,
@@ -3087,12 +3127,39 @@ impl<'a> Comp<'a, '_> {
         self.emet(Self::binaire(op).unwrap(), d, a, rb);
         Ok(())
     }
+    /// `this` d'une liaison partagée : lu, refusé en zone morte, et recopié dans le registre 0 pour
+    /// `super.x` et les champs.
+    fn ceci_lie(&mut self, d: Option<Rg>) {
+        let Some((t, _)) = self.h().ceci else { return };
+        self.lire(t, Some(0));
+        self.emet(Op::Verifier, 0, 0, 0);
+        if let Some(d) = d {
+            self.emet(Op::Copie, d, 0, 0);
+        }
+    }
     /// Appels : r[base] = fonction, r[base+1] = this, puis arguments, dans des registres consécutifs.
     fn appel(&mut self, c: &'a CallExpression<'a>, d: Option<Rg>) -> E<Rg> {
         let d = d.unwrap_or_else(|| self.reg());
         let sauve = self.h().libre;
         let base = self.reg();
         if matches!(c.callee, Expression::Super(_)) {
+            if let Some((t, f)) = self.h().ceci {
+                // La fonction et `new.target` sont ceux du constructeur, lus dans son contexte.
+                self.lire(f, Some(base));
+                let nt = self.h().nouv_cible.ok_or("super() sans new.target")?;
+                let r = self.reg();
+                self.lire(nt, Some(r));
+                let l = self.reg();
+                self.tableau_arguments(&c.arguments, l)?;
+                let v = self.reg();
+                self.lire(t, Some(v));
+                self.emet(Op::SuperAppel, v, base, 1);
+                self.ecrire(t, v);
+                self.emet(Op::Copie, 0, v, 0);
+                self.emet(Op::Champs, 0, 0, 0);
+                self.h().libre = sauve;
+                return Ok(0);
+            }
             if self.h().fleche {
                 return Err("super() dans une fléchée".into());
             }
@@ -3375,6 +3442,11 @@ impl<'a> Comp<'a, '_> {
                 }
                 self.controler(i, l);
                 self.lire(l, d)
+            }
+            Expression::ThisExpression(_) if self.h().ceci.is_some() => {
+                let r = dest!();
+                self.ceci_lie(Some(r));
+                r
             }
             Expression::ThisExpression(_) => match d {
                 Some(d) => {
@@ -3765,11 +3837,13 @@ impl<'a> Comp<'a, '_> {
                     self.attendre(v, v);
                 }
                 self.lire_membre(x, v, &Cle::Nom("done".into()))?;
-                self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+                if agen {
+                    self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+                }
                 let fin = self.emet(Op::SautV, x, 0, 0);
                 let ceder = self.ici();
                 let e = self.emet(Op::Essayer, 0, 0, 0);
-                self.emet(Op::Ceder, v, v, 0);
+                self.emet(Op::Ceder, v, v, !agen as u16);
                 self.emet(Op::FinEssai, 1, 0, 0);
                 let s = self.emet(Op::Saut, 0, 0, 0);
                 self.viser(s, la)?;
@@ -3802,6 +3876,10 @@ impl<'a> Comp<'a, '_> {
                     self.viser(s, suite)?;
                 }
                 self.poser(fins)?;
+                // Sa valeur n'est lue qu'une fois fini.
+                if !agen {
+                    self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+                }
                 self.emet(Op::Copie, t, v, 0);
                 self.copie(t, d)
             }
@@ -4054,7 +4132,8 @@ impl<'a> Comp<'a, '_> {
             }
             if a.operator == AssignmentOperator::Assign {
                 let surveillee = self.surveillee(i);
-                let r = self.nommer(&a.right, &i.name, match l { Lieu::Reg(r) if !surveillee => Some(r), _ => None })?;
+                let direct = self.registre_de(i, l).filter(|_| !surveillee);
+                let r = self.nommer(&a.right, &i.name, direct)?;
                 self.controler(i, l0);
                 self.affecter_nom(i, l, r);
                 return Ok(r);
@@ -4075,7 +4154,7 @@ impl<'a> Comp<'a, '_> {
                 self.emet(Op::Copie, t, x, 0);
                 x = t;
             }
-            let d = if let Lieu::Reg(r) = l { r } else { self.reg() };
+            let d = match self.registre_de(i, l) { Some(r) => r, None => self.reg() };
             self.calcul(a.operator.to_binary_operator().unwrap(), d, x, &a.right, None)?;
             self.affecter_nom(i, l, d);
             return Ok(d);

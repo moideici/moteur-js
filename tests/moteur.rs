@@ -106,7 +106,7 @@ fn react_repris_ailleurs() {
 
 #[test]
 fn erreurs_sans_plantage() {
-    for (s, m) in [("null.x", "Cannot read"), ("(function f() { f(); })()", "call stack"), ("throw 1", "1"), ("class A extends Object { constructor() { (() => super())(); } } new A()", "non géré"), ("throw 10n ** 3n", "1000"), ("let = = 3", "SyntaxError")] {
+    for (s, m) in [("null.x", "Cannot read"), ("(function f() { f(); })()", "call stack"), ("throw 1", "1"), ("class A { accessor x = 1 } new A()", "non géré"), ("throw 10n ** 3n", "1000"), ("let = = 3", "SyntaxError")] {
         let (r, ok) = lancer(&[&temp("e.js", s)]);
         assert!(!ok && r.contains(m), "{s} → {r}");
     }

@@ -1007,7 +1007,8 @@ impl Vm {
             self.detacher(o);
         }
         let f = self.t.l(o, 1);
-        let Some(c) = self.chercher(f, cle) else { return true };
+        // Le `prototype` pas encore créé d'une fonction ne s'efface pas plus que l'autre.
+        let Some(c) = self.chercher(f, cle) else { return !(self.t.sorte(o) == k::FON && cle == self.rac[rac::A_PROTOTYPE] && self.a_propre(o, cle)) };
         if c & FIXE != 0 {
             return false;
         }
@@ -1850,6 +1851,18 @@ impl Vm {
         }
         if self.t.est(recu, k::VUE) && vues::numerique(self, cle).is_some() {
             return objets::poser_sur(self, recu, cle, v);
+        }
+        // Un receveur autre que l'objet visé : ni primitif, ni accesseur, ni lecture seule.
+        if !self.t.est_objet(recu) {
+            self.refus = true;
+            let c = self.rust_cle(cle);
+            return Err(self.erreur(&format!("TypeError: Cannot create property '{c}' on a primitive value")));
+        }
+        if recu != o && !self.t.est(recu, k::PROXY) {
+            if self.case(self.t.l(recu, 1), cle).is_some_and(|c| c & (ACCES | LECTURE) != 0) {
+                self.refus = true;
+                return Err(self.lecture_seule(cle));
+            }
         }
         if self.t.est_objet(recu) {
             if self.t.l(recu, 0) & INEXT != 0 {
@@ -2697,7 +2710,7 @@ impl Vm {
     fn ordinaire(&mut self, nom: &str, bas: u32, argc: u32) -> bool {
         let c = self.pl(bas + 1);
         // Un indice hérité transparaît par les trous : ces tableaux-là passent à la version générique.
-        if !self.t.est(c, k::TAB) || self.t.l(c, 0) & ARGS != 0 && nom != "slice" || !self.simple(c) || self.indices_herites && (0..self.t.l(c, 4)).any(|i| self.el(c, i) == TROU) {
+        if !self.t.est(c, k::TAB) || self.t.l(c, 0) & ARGS != 0 && nom != "slice" || !self.simple(c) || self.indices_herites && (matches!(nom, "forEach" | "every" | "some" | "map" | "filter" | "reduce" | "reduceRight" | "find" | "findIndex") || (0..self.t.l(c, 4)).any(|i| self.el(c, i) == TROU)) {
             return false;
         }
         // Un point de départ à convertir peut appeler du JavaScript : c'est l'affaire de la version générique.
@@ -2722,7 +2735,7 @@ impl Vm {
         // `concat` étale aussi les objets qui le demandent (`Symbol.isConcatSpreadable`).
         nom != "concat" || (0..argc).all(|i| {
             let v = self.pl(bas + 2 + i);
-            !self.t.est_objet(v) || (self.simple(v) && self.t.l(v, 0) & ARGS == 0)
+            !self.t.est_objet(v) || (self.simple(v) && self.t.l(v, 0) & ARGS == 0 && self.nombre(self.t.l(v, 1)) == 0)
         })
     }
     pub fn generique(&mut self, nom: &str) -> Res {
@@ -4061,12 +4074,14 @@ impl Vm {
                 Op::SuperAppel => {
                     decoder!(a, bb, c);
                     let h = *self.cadres.last().unwrap();
-                    if g!(a) != TROU || h.nt == 0 {
-                        self.erreur(if h.nt == 0 { "SyntaxError: non géré : super() dans une fonction fléchée" } else { "ReferenceError: Super constructor may only be called once" });
+                    // `c` : constructeur et `new.target` pris dans deux registres (appel par une liaison partagée).
+                    let (fon, nt) = if c != 0 { (g!(bb), g!(bb + 1)) } else { (h.fon, h.nt) };
+                    if g!(a) != TROU || nt == 0 {
+                        self.erreur(if nt == 0 { "SyntaxError: non géré : super() dans une fonction fléchée" } else { "ReferenceError: Super constructor may only be called once" });
                         leve!();
                     }
                     ranger!();
-                    let (f, l) = (self.proto_de(h.fon), g!(bb + 2));
+                    let (f, l) = (self.proto_de(fon), g!(bb + 2));
                     if !self.appelable(f) {
                         self.erreur("TypeError: Super constructor is not a constructor");
                         leve!();
@@ -4074,7 +4089,7 @@ impl Vm {
                     self.pw(h.haut, f);
                     self.pw(h.haut + 1, INDEF);
                     let n = ou!(self.deverser(h.haut + 2, l));
-                    match self.entrer(h.haut, n, a as u16, h.nt) {
+                    match self.entrer(h.haut, n, a as u16, nt) {
                         Ok(None) => charger!(),
                         Ok(Some(v)) => {
                             charger!();
@@ -4091,11 +4106,15 @@ impl Vm {
                         if p == NUL {
                             proto = NUL;
                         } else {
-                            if !self.appelable(p) {
+                            if !self.constructeur(p) {
                                 self.erreur("TypeError: Class extends value is not a constructor or null");
                                 leve!();
                             }
                             proto = ou!(self.lire(p, self.rac[rac::A_PROTOTYPE]));
+                            if proto != NUL && !self.t.est_objet(proto) {
+                                self.erreur("TypeError: Class extends value does not have a valid prototype property");
+                                leve!();
+                            }
                             self.changer_proto(f, p);
                         }
                     }
@@ -4164,6 +4183,10 @@ impl Vm {
                     let (h, x) = (self.t.l(self.cadres.last().unwrap().fon, 7), g!(bb));
                     let x = ou!(self.cle(x));
                     let p = if h == 0 { NUL } else { self.proto_de(h) };
+                    if h != 0 && p == NUL {
+                        self.erreur("TypeError: Cannot read properties of null (super)");
+                        leve!();
+                    }
                     let v = if p == NUL { INDEF } else { ou!(self.lire_(p, x)) };
                     if v == MARQUE {
                         if self.acces.3 == 0 { self.acces.1 = g!(0) }
@@ -4176,6 +4199,10 @@ impl Vm {
                     let (h, x, v) = (self.t.l(self.cadres.last().unwrap().fon, 7), g!(a), g!(bb));
                     let x = ou!(self.cle(x));
                     let p = if h == 0 { NUL } else { self.proto_de(h) };
+                    if h != 0 && p == NUL {
+                        self.erreur("TypeError: Cannot set properties of null (super)");
+                        leve!();
+                    }
                     let o = g!(0);
                     if ou!(self.ecrire_(if p == NUL { o } else { p }, x, v, o)) == MARQUE { jouer!(u16::MAX) }
                 }
@@ -4245,7 +4272,8 @@ impl Vm {
                     let x = self.cadres.last().unwrap().gen;
                     let v = g!(bb);
                     self.suspendre(x, a as u16);
-                    rendre!(self.resultat(v, false))
+                    // `yield*` ordinaire : le résultat de l'itérateur intérieur passe tel quel.
+                    rendre!(if c != 0 { v } else { self.resultat(v, false) })
                 }
                 op @ (Op::GenRendre | Op::GenFin) => {
                     decoder!(a, bb, c);

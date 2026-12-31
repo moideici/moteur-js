@@ -175,7 +175,7 @@ fn ecrire(t: f64, g: i32) -> String {
     }
     let d = if matches!(g, 3 | 4) { 0.0 } else { decalage(t) };
     let [y, mo, j, s, h, mi, se, ms] = champs(t + d).map(|x| x as i64);
-    let an = if y < 0 { format!("-{:06}", -y) } else { format!("{y:04}") };
+    let an = if y < 0 { format!("-{:04}", -y) } else { format!("{y:04}") };
     let jour = format!("{} {} {j:02} {an}", JOURS[s as usize], MOIS[mo as usize]);
     let (sg, dm) = (if d < 0.0 { '-' } else { '+' }, (d.abs() / 6e4) as i64);
     let heure = format!("{h:02}:{mi:02}:{se:02} GMT{sg}{:02}{:02} ({})", dm / 60, dm % 60, if d == 0.0 { "Coordinated Universal Time".to_string() } else { format!("GMT{sg}{:02}:{:02}", dm / 60, dm % 60) });
