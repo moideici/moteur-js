@@ -106,6 +106,10 @@ pub const ENSEMBLE: u32 = ARGS;
 pub const PERCE: u32 = DICO;
 /// Fonction dont `name` et `length` sont des propriétés de sa forme (ou ont été effacées). Même bit.
 pub const POSEE: u32 = DICO;
+/// Mot 5 d'un tableau (percé quand il en porte un) : sa longueur n'est plus modifiable.
+pub const LONGUEUR_FIXE: u32 = 1;
+/// Mot 5 d'un objet `arguments` dont `length` et `Symbol.iterator` sont devenus des propriétés de sa forme.
+pub const LONGUEUR_PROPRE: u32 = 2;
 /// Tableau gelé.
 pub const FIGE: u32 = 1 << 14;
 

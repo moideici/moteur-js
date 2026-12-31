@@ -876,12 +876,13 @@
   });
 
   // ---- ensembles ----
-  // `f.caller` et `f.arguments` lèvent, sauf sur une fonction ordinaire non stricte (qui n'en a pas).
+  // `%ThrowTypeError%`, qui garde `caller`, `arguments` et le `callee` strict.
   {
-    const acces = { get caller() { if (N.restreinte(this)) throw new TypeError("'caller' and 'arguments' are restricted"); return undefined; }, set caller(v) { if (N.restreinte(this)) throw new TypeError("'caller' and 'arguments' are restricted"); } };
-    const d = Object.getOwnPropertyDescriptor(acces, 'caller');
-    Object.defineProperty(Function.prototype, 'caller', { get: d.get, set: d.set, enumerable: false, configurable: true });
-    Object.defineProperty(Function.prototype, 'arguments', { get: d.get, set: d.set, enumerable: false, configurable: true });
+    const lanceur = (0, () => { throw new TypeError("'caller', 'callee' and 'arguments' are restricted"); });
+    Object.freeze(lanceur);
+    N.racine('lanceur', lanceur);
+    Object.defineProperty(Function.prototype, 'caller', { get: lanceur, set: lanceur, enumerable: false, configurable: true });
+    Object.defineProperty(Function.prototype, 'arguments', { get: lanceur, set: lanceur, enumerable: false, configurable: true });
   }
   // `Temporal` : rien n'est évalué tant qu'aucune page n'y touche.
   {

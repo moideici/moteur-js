@@ -471,7 +471,7 @@ ops! {$ m pc r b e i a bb c;
         let o = g!(bb);
         if !est_ref(o) { lent!() }
         let n = match sorte(b, o) {
-            k::TAB => 4,
+            k::TAB if l(b, o, 5) & LONGUEUR_PROPRE == 0 => 4,
             k::T8 | k::T16 | k::CORDE => 1,
             _ => lent!(),
         };
@@ -506,7 +506,7 @@ ops! {$ m pc r b e i a bb c;
         let (o, x, v) = (g!(a), g!(bb), g!(c));
         if !est_ent(x) || !est_ref(o) || l(b, o, 0) & (0xff | FIGE | PERCE | INEXT) != k::TAB as u32 { lent!(ecrire_el_lent) }
         let (n, t) = (val_ent(x) as u32, l(b, o, 3));
-        if t == 0 || n >= l(b, t, 1) || n > l(b, o, 4) || !sans_barriere(b, t, v) { lent!(ecrire_el_lent) }
+        if t == 0 || n >= l(b, t, 1) || n > l(b, o, 4) || (n == l(b, o, 4) && l(b, o, 0) & ARGS != 0) || !sans_barriere(b, t, v) { lent!(ecrire_el_lent) }
         e_(b, t, 2 + n as usize, v);
         if n == l(b, o, 4) { e_(b, o, 4, n + 1) }
     }
@@ -514,7 +514,7 @@ ops! {$ m pc r b e i a bb c;
         let (o, x, v) = (g!(a), g!(bb), g!(c));
         if !est_ref(o) { lent!() }
         let m = &mut *m;
-        if est_ent(x) && val_ent(x) >= 0 && l(b, o, 0) & (0xff | FIGE | PERCE | INEXT) == k::TAB as u32 {
+        if est_ent(x) && val_ent(x) >= 0 && l(b, o, 0) & (0xff | FIGE | PERCE | INEXT | ARGS) == k::TAB as u32 {
             ou!(m.mettre_el_loin(o, val_ent(x) as u32, v));
             suite!()
         }

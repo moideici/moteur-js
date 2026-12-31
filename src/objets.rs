@@ -61,7 +61,12 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
         }
     }
     let perce = m.t.est(o, k::TAB) && m.t.l(o, 0) & PERCE != 0;
-    if m.t.est_texte(o) || m.t.est(o, k::TAB) {
+    if m.t.est(o, k::TAB) && m.t.l(o, 0) & ARGS != 0 {
+        if m.t.l(o, 5) & LONGUEUR_PROPRE == 0 {
+            l.push((m.rac[rac::A_LENGTH], CACHEE));
+            l.push((m.rac[rac::S_ITER], CACHEE));
+        }
+    } else if m.t.est_texte(o) || m.t.est(o, k::TAB) {
         l.push((m.rac[rac::A_LENGTH], CACHEE | FIXE));
     }
     if m.t.est(o, k::FON) {
@@ -134,7 +139,32 @@ pub fn cles_propres(m: &mut Vm, o: V) -> Rs<Vec<R>> {
         let Some(f) = f else { return cles_propres(m, c) };
         let r = m.appeler(f, g, &[c])?;
         let r = en_tableau(m, r)?;
-        return (0..m.t.l(r, 4)).map(|i| m.cle(m.el(r, i))).collect();
+        let mut l = vec![];
+        let mut vus = rustc_hash::FxHashSet::default();
+        for i in 0..m.t.l(r, 4) {
+            let x = m.el(r, i);
+            if x == TROU || !(m.t.est_texte(x) || m.t.est(x, k::SYM)) {
+                return Err(refuse_proxy(m, "ownKeys"));
+            }
+            let x = m.cle(x)?;
+            if !vus.insert(x) {
+                return Err(refuse_proxy(m, "ownKeys"));
+            }
+            l.push(x);
+        }
+        // Une propriété non configurable ne se cache pas ; une cible non extensible a exactement ces clés.
+        let ext = extensible(m, c)?;
+        let cibles = cles_propres(m, c)?;
+        for &x in &cibles {
+            let fixe = descripteur(m, c, x)?.is_some_and(|d| d.1 & FIXE != 0);
+            if (fixe || !ext) && !vus.contains(&x) {
+                return Err(refuse_proxy(m, "ownKeys"));
+            }
+        }
+        if !ext && cibles.len() != l.len() {
+            return Err(refuse_proxy(m, "ownKeys"));
+        }
+        return Ok(l);
     }
     Ok(lister(m, o).into_iter().map(|x| x.0).collect())
 }
@@ -160,10 +190,28 @@ pub fn descripteur(m: &mut Vm, o: V, c: R) -> Rs<Option<(V, u32)>> {
         let (x, g, f) = piege(m, o, "getOwnPropertyDescriptor")?;
         let Some(f) = f else { return descripteur(m, x, c) };
         let d = m.appeler(f, g, &[x, c])?;
+        if d != INDEF && !m.t.est_objet(d) {
+            return Err(refuse_proxy(m, "getOwnPropertyDescriptor"));
+        }
+        let cible = descripteur(m, x, c)?;
         if d == INDEF {
+            if let Some(t) = cible {
+                if t.1 & FIXE != 0 || !extensible(m, x)? {
+                    return Err(refuse_proxy(m, "getOwnPropertyDescriptor"));
+                }
+            }
             return Ok(None);
         }
-        return lire_desc(m, d, None).map(Some);
+        let ext = extensible(m, x)?;
+        let r = lire_desc(m, d, None)?;
+        let valide = match cible {
+            None => ext && r.1 & FIXE == 0,
+            Some(t) => compatible(m, r, t) && !(r.1 & FIXE != 0 && (t.1 & FIXE == 0 || (r.1 & (ACCES | LECTURE) == LECTURE && t.1 & (ACCES | LECTURE) == 0))),
+        };
+        if !valide {
+            return Err(refuse_proxy(m, "getOwnPropertyDescriptor"));
+        }
+        return Ok(Some(r));
     }
     if !m.t.est_objet(o) {
         let (x, i) = (m.trouver(o, c), m.indice(c));
@@ -192,9 +240,11 @@ pub fn descripteur(m: &mut Vm, o: V, c: R) -> Rs<Option<(V, u32)>> {
         Some(Trouve::Valeur(v)) => {
             let fige = if m.t.l(o, 0) & FIGE != 0 { LECTURE | FIXE } else { 0 };
             let dr = match m.t.sorte(o) {
-                k::TAB if c == m.rac[rac::A_LENGTH] => CACHEE | FIXE | fige,
+                k::TAB if m.t.l(o, 0) & ARGS != 0 && (c == m.rac[rac::A_LENGTH] || c == m.rac[rac::S_ITER]) => CACHEE | fige,
+                k::TAB if c == m.rac[rac::A_LENGTH] => CACHEE | FIXE | fige | if m.t.l(o, 5) & LONGUEUR_FIXE != 0 { LECTURE } else { 0 },
                 k::TAB => fige,
                 k::FON if c == m.rac[rac::A_PROTOTYPE] => CACHEE | FIXE | if est_ref(m.t.l(o, 3)) && val_ent(m.t.l(m.t.l(o, 3), 5)) as u32 & F_CLASSE != 0 { LECTURE } else { 0 },
+                k::FON if c == m.rac[rac::A_CALLER] || c == m.rac[rac::A_ARGUMENTS] => CACHEE | LECTURE | FIXE,
                 k::FON => CACHEE | LECTURE,
                 _ if m.t.l(o, 0) & GLOBAL != 0 && { let n = m.rust(c); m.index(&n) < val_ent(m.rac[rac::N_BASE]) as u32 } => CACHEE,
                 _ => 0,
@@ -203,6 +253,78 @@ pub fn descripteur(m: &mut Vm, o: V, c: R) -> Rs<Option<(V, u32)>> {
         }
         _ => None,
     })
+}
+#[cold]
+fn refuse_proxy(m: &mut Vm, piege: &str) {
+    m.erreur(&format!("TypeError: '{piege}' on proxy: trap result is incompatible with the target"))
+}
+/// `IsCompatiblePropertyDescriptor` pour une description complète, face à celle de la cible.
+fn compatible(m: &mut Vm, (v, dr): (V, u32), (w, x): (V, u32)) -> bool {
+    if x & FIXE == 0 {
+        return true;
+    }
+    if dr & FIXE == 0 || (dr ^ x) & (CACHEE | ACCES) != 0 {
+        return false;
+    }
+    if x & ACCES != 0 {
+        m.t.l(v, 2) == m.t.l(w, 2) && m.t.l(v, 3) == m.t.l(w, 3)
+    } else {
+        x & LECTURE == 0 || (dr & LECTURE != 0 && meme_valeur(m, v, w))
+    }
+}
+/// `ToPropertyDescriptor` puis `FromPropertyDescriptor` : le piège reçoit un objet neuf, des seuls
+/// champs donnés.
+fn normaliser(m: &mut Vm, d: V) -> Rs<V> {
+    if !m.t.est_objet(d) {
+        return Err(m.erreur("TypeError: Property description must be an object"));
+    }
+    let mut champs = vec![];
+    for n in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        if let Some(mut v) = champ(m, d, n)? {
+            if matches!(n, "enumerable" | "configurable" | "writable") {
+                v = bool_v(m.vrai(v));
+            } else if n != "value" && v != INDEF && !m.appelable(v) {
+                return Err(m.erreur("TypeError: Getter must be a function"));
+            }
+            champs.push((n, v));
+        }
+    }
+    if champs.iter().any(|x| matches!(x.0, "get" | "set")) && champs.iter().any(|x| matches!(x.0, "value" | "writable")) {
+        return Err(m.erreur("TypeError: Invalid property descriptor"));
+    }
+    let o = m.objet();
+    for (n, v) in champs {
+        let n = m.nom(n);
+        m.definir(o, n, v, 0);
+    }
+    Ok(o)
+}
+/// Après un piège `defineProperty` qui a dit oui.
+fn verifier_definition(m: &mut Vm, cible: V, c: R, d: V) -> Rs<()> {
+    let t = descripteur(m, cible, c)?;
+    let ext = extensible(m, cible)?;
+    let (e, k, v, w, g, s) = (champ(m, d, "enumerable")?, champ(m, d, "configurable")?, champ(m, d, "value")?, champ(m, d, "writable")?, champ(m, d, "get")?, champ(m, d, "set")?);
+    let fige = k == Some(FAUX);
+    let valide = match t {
+        None => ext && !fige,
+        Some((tv, x)) => {
+            let libre = x & FIXE == 0;
+            let accesseur = g.is_some() || s.is_some();
+            let donnee = v.is_some() || w.is_some();
+            let permis = libre
+                || (k != Some(VRAI)
+                    && e.is_none_or(|e| (e == VRAI) == (x & CACHEE == 0))
+                    && !(accesseur && x & ACCES == 0)
+                    && !(donnee && x & ACCES != 0)
+                    && if x & ACCES != 0 {
+                        g.is_none_or(|g| g == m.t.l(tv, 2)) && s.is_none_or(|s| s == m.t.l(tv, 3))
+                    } else {
+                        x & LECTURE == 0 || (w != Some(VRAI) && v.is_none_or(|v| meme_valeur(m, v, tv)))
+                    });
+            permis && !(fige && libre) && !(x & (FIXE | ACCES | LECTURE) == FIXE && w == Some(FAUX))
+        }
+    };
+    if valide { Ok(()) } else { Err(refuse_proxy(m, "defineProperty")) }
 }
 fn champ(m: &mut Vm, d: V, n: &str) -> Rs<Option<V>> {
     let c = m.nom(n);
@@ -243,8 +365,13 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
         let (x, g, f) = piege(m, o, "defineProperty")?;
         return match f {
             Some(f) => {
+                let d = normaliser(m, d)?;
                 let r = m.appeler(f, g, &[x, c, d])?;
-                Ok(m.vrai(r))
+                if !m.vrai(r) {
+                    return Ok(false);
+                }
+                verifier_definition(m, x, c, d)?;
+                Ok(true)
             }
             None => poser_desc(m, x, c, d),
         };
@@ -253,7 +380,15 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
         m.poser_nom_longueur(o);
     }
     let avant = descripteur(m, o, c)?;
-    let (v, dr) = lire_desc(m, d, avant)?;
+    let (mut v, dr) = lire_desc(m, d, avant)?;
+    // La longueur d'un tableau est convertie en nombre avant d'être comparée.
+    if dr & ACCES == 0 && c == m.rac[rac::A_LENGTH] && m.t.est(o, k::TAB) && m.t.l(o, 0) & ARGS == 0 {
+        let x = m.num(v)?;
+        if x as u32 as f64 != x {
+            return Err(m.erreur("RangeError: Invalid array length"));
+        }
+        v = m.t.nombre(x);
+    }
     if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW {
         if let Some(n) = vues::numerique(m, c) {
             // Seule la valeur d'un élément valide peut changer ; ses droits sont fixes.
@@ -281,12 +416,32 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
         None if m.t.l(o, 0) & INEXT != 0 => return Ok(false),
         _ => {}
     }
+    if m.t.sorte(o) == k::TAB {
+        let au_dela = m.indice(c).is_some_and(|i| i >= m.t.l(o, 4));
+        if m.t.l(o, 0) & ARGS != 0 {
+            if au_dela || c == m.rac[rac::A_LENGTH] || c == m.rac[rac::S_ITER] {
+                m.detacher(o);
+            }
+        } else if au_dela && m.t.l(o, 5) & LONGUEUR_FIXE != 0 {
+            return Ok(false);
+        }
+    }
     match m.t.sorte(o) {
-        k::TAB if c == m.rac[rac::A_LENGTH] => {
+        k::TAB if c == m.rac[rac::A_LENGTH] && m.t.l(o, 0) & ARGS == 0 => {
             if dr & ACCES != 0 {
                 return Ok(false);
             }
-            m.ecrire(o, c, v)?;
+            // Non modifiable : la valeur, déjà vérifiée identique, n'est pas réécrite.
+            if m.t.l(o, 5) & LONGUEUR_FIXE == 0 {
+                let r = m.ecrire(o, c, v);
+                if dr & LECTURE != 0 {
+                    let d = m.t.l(o, 5);
+                    m.t.e(o, 5, d | LONGUEUR_FIXE);
+                    let h = m.t.l(o, 0);
+                    m.t.e(o, 0, h | PERCE);
+                }
+                r?;
+            }
         }
         k::TAB if m.indice(c).is_some() => {
             let i = m.indice(c).unwrap();
@@ -370,7 +525,15 @@ pub fn dans(m: &mut Vm, o: V, x: V) -> Rs<bool> {
             let (c, g, f) = piege(m, o, "has")?;
             if let Some(f) = f {
                 let r = m.appeler(f, g, &[c, x])?;
-                return Ok(m.vrai(r));
+                if m.vrai(r) {
+                    return Ok(true);
+                }
+                if let Some(t) = descripteur(m, c, x)? {
+                    if t.1 & FIXE != 0 || !extensible(m, c)? {
+                        return Err(refuse_proxy(m, "has"));
+                    }
+                }
+                return Ok(false);
             }
             o = c;
             continue;
@@ -399,7 +562,15 @@ pub fn effacer(m: &mut Vm, o: V, x: V) -> Rs<bool> {
         return match f {
             Some(f) => {
                 let r = m.appeler(f, g, &[c, x])?;
-                Ok(m.vrai(r))
+                if !m.vrai(r) {
+                    return Ok(false);
+                }
+                if let Some(t) = descripteur(m, c, x)? {
+                    if t.1 & FIXE != 0 || !extensible(m, c)? {
+                        return Err(refuse_proxy(m, "deleteProperty"));
+                    }
+                }
+                Ok(true)
             }
             None => effacer(m, c, x),
         };
@@ -408,7 +579,7 @@ pub fn effacer(m: &mut Vm, o: V, x: V) -> Rs<bool> {
         m.poser_nom_longueur(o);
     }
     if m.t.est(o, k::TAB) {
-        if x == m.rac[rac::A_LENGTH] || (m.t.l(o, 0) & FIGE != 0 && m.a_propre(o, x)) {
+        if (x == m.rac[rac::A_LENGTH] && m.t.l(o, 0) & ARGS == 0) || (m.t.l(o, 0) & FIGE != 0 && m.a_propre(o, x)) {
             return Ok(false);
         }
         if let Some(i) = m.indice(x).filter(|_| m.t.l(o, 0) & PERCE == 0 || m.case(m.t.l(o, 1), x).is_none()) {
@@ -459,7 +630,16 @@ fn proto_vu(m: &mut Vm, o: V) -> Rs<V> {
     if m.t.est(o, k::PROXY) {
         let (c, g, f) = piege(m, o, "getPrototypeOf")?;
         return match f {
-            Some(f) => m.appeler(f, g, &[c]),
+            Some(f) => {
+                let p = m.appeler(f, g, &[c])?;
+                if p != NUL && !m.t.est_objet(p) {
+                    return Err(refuse_proxy(m, "getPrototypeOf"));
+                }
+                if !extensible(m, c)? && proto_vu(m, c)? != p {
+                    return Err(refuse_proxy(m, "getPrototypeOf"));
+                }
+                Ok(p)
+            }
             None => proto_vu(m, c),
         };
     }
@@ -499,7 +679,7 @@ fn pas(m: &mut Vm, c: R) -> Rs<Result<V, V>> {
         m.t.e(c, 5, ent((i + n) as i32));
         return Ok(Ok(if n == 1 { m.caractere(s, i) } else { crate::natif::sous_texte(m, s, i, i + 2) }));
     }
-    let n = if m.t.est(s, k::TAB) {
+    let n = if m.t.est(s, k::TAB) && m.t.l(s, 5) & LONGUEUR_PROPRE == 0 {
         m.t.l(s, 4)
     } else if m.t.est(s, k::VUE) {
         vues::longueur(m, s).ok_or_else(|| m.erreur("TypeError: TypedArray is detached or out of bounds"))?
@@ -576,6 +756,15 @@ pub fn iter_suivant(m: &mut Vm, o: V, n: &mut V) -> Rs<Result<V, V>> {
     if est_ent(*n) {
         if m.t.est(o, k::TAB) {
             let i = val_ent(*n);
+            if m.t.l(o, 5) & LONGUEUR_PROPRE != 0 {
+                // `arguments` dont la longueur a été changée : elle fait foi.
+                let l = m.lire(o, m.rac[rac::A_LENGTH])?;
+                if i as f64 >= m.num(l)? {
+                    return Ok(Err(INDEF));
+                }
+                *n = ent(i + 1);
+                return Ok(Ok(m.lire_el(o, ent(i))?));
+            }
             if i as u32 >= m.t.l(o, 4) {
                 return Ok(Err(INDEF));
             }
@@ -848,7 +1037,13 @@ fn nouveau_proto(m: &mut Vm, o: V, p: V) -> Rs<bool> {
         return match f {
             Some(f) => {
                 let r = m.appeler(f, g, &[c, p])?;
-                Ok(m.vrai(r))
+                if !m.vrai(r) {
+                    return Ok(false);
+                }
+                if !extensible(m, c)? && proto_vu(m, c)? != p {
+                    return Err(refuse_proxy(m, "setPrototypeOf"));
+                }
+                Ok(true)
             }
             None => nouveau_proto(m, c, p),
         };
@@ -960,6 +1155,10 @@ fn bloquer(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
         if niveau > 0 && vues::longueur(m, x).unwrap_or(0) > 0 {
             return Err(m.erreur("TypeError: Cannot freeze or seal array buffer views with elements"));
         }
+    }
+    // Scellé ou gelé, un objet `arguments` doit verrouiller aussi sa longueur.
+    if niveau > 0 && m.t.sorte(x) == k::TAB && m.t.l(x, 0) & ARGS != 0 {
+        m.detacher(x);
     }
     let h = m.t.l(x, 0);
     m.t.e(x, 0, h | INEXT | if niveau == 2 && m.t.sorte(x) == k::TAB { FIGE } else { 0 });
@@ -1294,6 +1493,7 @@ pub fn racine(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let i = match m.rust(s).as_str() {
         "tableau" => rac::ITER_TAB,
         "unscopables" => rac::S_UNSCOPABLES,
+        "lanceur" => rac::LANCEUR,
         "map" => rac::ITER_MAP,
         "set" => rac::ITER_SET,
         "generiques" => rac::GENERIQUES,

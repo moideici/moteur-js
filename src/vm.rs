@@ -110,7 +110,11 @@ pub mod rac {
     /// Texte de la dernière recherche réussie (`RegExp.input`).
     pub const REGEX_SUJET: usize = 144;
     pub const S_UNSCOPABLES: usize = 145;
-    pub const N: usize = 146;
+    /// `%ThrowTypeError%`, et les noms qu'il garde.
+    pub const LANCEUR: usize = 146;
+    pub const A_CALLER: usize = 147;
+    pub const A_ARGUMENTS: usize = 148;
+    pub const N: usize = 149;
 }
 
 #[derive(Clone, Copy)]
@@ -335,7 +339,7 @@ impl Vm {
     pub fn new() -> Vm {
         let mut m = Vm::nue();
         m.rac[rac::GLOB] = m.t.vals(256, TROU);
-        for (i, s) in [(rac::A_LENGTH, "length"), (rac::A_PROTOTYPE, "prototype"), (rac::A_CONSTRUCTOR, "constructor"), (rac::A_NAME, "name"), (rac::A_MESSAGE, "message"), (rac::T_VIDE, ""), (rac::T_VRAI, "true"), (rac::T_FAUX, "false"), (rac::T_NUL, "null"), (rac::A_TOSTRING, "toString"), (rac::A_VALUE, "value"), (rac::A_DONE, "done"), (rac::A_NEXT, "next"), (rac::A_RETURN, "return"), (rac::A_VALUEOF, "valueOf"), (rac::A_THEN, "then"), (rac::A_STACK, "stack"), (rac::A_GET, "get"), (rac::A_SET, "set")] {
+        for (i, s) in [(rac::A_LENGTH, "length"), (rac::A_PROTOTYPE, "prototype"), (rac::A_CONSTRUCTOR, "constructor"), (rac::A_NAME, "name"), (rac::A_MESSAGE, "message"), (rac::T_VIDE, ""), (rac::T_VRAI, "true"), (rac::T_FAUX, "false"), (rac::T_NUL, "null"), (rac::A_TOSTRING, "toString"), (rac::A_VALUE, "value"), (rac::A_DONE, "done"), (rac::A_NEXT, "next"), (rac::A_RETURN, "return"), (rac::A_VALUEOF, "valueOf"), (rac::A_THEN, "then"), (rac::A_STACK, "stack"), (rac::A_GET, "get"), (rac::A_SET, "set"), (rac::A_CALLER, "caller"), (rac::A_ARGUMENTS, "arguments")] {
             m.rac[i] = m.nom(s);
         }
         for (i, s) in TYPES.iter().enumerate() {
@@ -898,6 +902,9 @@ impl Vm {
                 self.t.e(self.rac[rac::GLOB], 2 + i as usize, TROU);
             }
         }
+        if self.t.sorte(o) == k::TAB && self.t.l(o, 0) & ARGS != 0 && (cle == self.rac[rac::A_LENGTH] || cle == self.rac[rac::S_ITER]) {
+            self.detacher(o);
+        }
         let f = self.t.l(o, 1);
         let Some(c) = self.chercher(f, cle) else { return true };
         if c & FIXE != 0 {
@@ -1329,9 +1336,20 @@ impl Vm {
                 Trouve::Proxy(p) => {
                     let (c, g) = self.proxy(p)?;
                     let f = self.lire(g, self.rac[rac::A_GET])?;
-                    if f == INDEF {
+                    if f == INDEF || f == NUL {
                         x = c;
                         continue;
+                    }
+                    // Cible à propriété figée (rare) : le résultat du piège est vérifié.
+                    if !self.t.est(c, k::PROXY) {
+                        if let Some((w, dr)) = objets::descripteur(self, c, cle)?.filter(|d| d.1 & FIXE != 0) {
+                            let r = self.appeler(f, g, &[c, cle, o])?;
+                            let faux = if dr & ACCES != 0 { self.t.l(w, 2) == INDEF && r != INDEF } else { dr & LECTURE != 0 && !objets::meme_valeur(self, r, w) };
+                            if faux {
+                                return Err(self.erreur("TypeError: 'get' on proxy: trap returned a different value for a frozen property"));
+                            }
+                            return Ok(r);
+                        }
                     }
                     self.acces = (f, g, [c, cle, o, 0], 3);
                     return Ok(MARQUE);
@@ -1442,15 +1460,19 @@ impl Vm {
             }
             k::TAB => {
                 if cle == self.rac[rac::A_LENGTH] {
-                    return Some(self.t.nombre(self.t.l(o, 4) as f64));
+                    return (self.t.l(o, 5) & LONGUEUR_PROPRE == 0).then(|| self.t.nombre(self.t.l(o, 4) as f64));
                 }
-                if self.t.l(o, 0) & ARGS != 0 && cle == self.rac[rac::S_ITER] {
+                if self.t.l(o, 0) & ARGS != 0 && cle == self.rac[rac::S_ITER] && self.t.l(o, 5) & LONGUEUR_PROPRE == 0 {
                     return Some(self.rac[rac::ITER_TAB]);
                 }
                 let i = self.indice(cle)?;
                 Some(self.el(o, i)).filter(|&v| v != TROU)
             }
             k::FON => {
+                // Une fonction ordinaire non stricte a les siens, vides : ceux de `Function.prototype` lèvent.
+                if (cle == self.rac[rac::A_CALLER] || cle == self.rac[rac::A_ARGUMENTS]) && !self.restreinte(o) && !est_ent(self.t.l(o, 3)) {
+                    return Some(INDEF);
+                }
                 if cle == self.rac[rac::A_PROTOTYPE] {
                     let c = self.t.l(o, 3);
                     if est_ent(c) || { let d = val_ent(self.t.l(c, 5)) as u32; d & (F_FLECHE | F_METHODE | F_ASYNC) != 0 && d & F_GEN == 0 } {
@@ -1550,7 +1572,13 @@ impl Vm {
                 if h & FIGE != 0 {
                     return Err(self.lecture_seule(cle));
                 }
-                if cle == self.rac[rac::A_LENGTH] {
+                if h & ARGS != 0 && (cle == self.rac[rac::A_LENGTH] || cle == self.rac[rac::S_ITER]) {
+                    self.detacher(o);
+                }
+                if cle == self.rac[rac::A_LENGTH] && self.t.l(o, 5) & LONGUEUR_PROPRE == 0 {
+                    if self.t.l(o, 5) & LONGUEUR_FIXE != 0 {
+                        return Err(self.lecture_seule(cle));
+                    }
                     let x = self.num(v)?;
                     let mut n = x as u32;
                     if n as f64 != x {
@@ -1571,8 +1599,15 @@ impl Vm {
                     return Ok(INDEF);
                 }
                 if let Some(i) = self.indice(cle).filter(|&i| (h & PERCE == 0 || self.case(self.t.l(o, 1), cle).is_none()) && (h & INEXT == 0 || (i < self.t.l(o, 4) && self.el(o, i) != TROU))) {
+                    self.au_dela(o, i, cle)?;
                     self.mettre_el_loin(o, i, v)?;
                     return Ok(INDEF);
+                }
+                if let Some(i) = self.indice(cle) {
+                    // Élément à part (accesseur, droits) ou tableau non extensible.
+                    if self.case(self.t.l(o, 1), cle).is_none() {
+                        self.au_dela(o, i, cle)?;
+                    }
                 }
             }
             k::VUE if self.t.l(o, 6) != vues::DATAVIEW => {
@@ -1702,6 +1737,7 @@ impl Vm {
             let f = self.t.l(recu, 1);
             if self.t.est(recu, k::TAB) && self.indice(cle).is_some() && (self.t.l(recu, 0) & PERCE == 0 || self.case(f, cle).is_none()) {
                 let i = self.indice(cle).unwrap();
+                self.au_dela(recu, i, cle)?;
                 self.mettre_el_loin(recu, i, v)?;
             } else if self.case(f, cle).is_some_and(|c| c & ACCES != 0) {
                 return self.ecrire_(recu, cle, v, recu);
@@ -1755,6 +1791,30 @@ impl Vm {
         let h = self.t.l(o, 0);
         self.t.e(o, 0, h | PERCE);
         self.redefinir(o, c, v, dr);
+        Ok(())
+    }
+    /// Un objet `arguments` : `length` cesse de suivre les éléments.
+    pub fn detacher(&mut self, o: R) {
+        if self.t.l(o, 5) & LONGUEUR_PROPRE != 0 {
+            return;
+        }
+        let n = self.t.nombre(self.t.l(o, 4) as f64);
+        let d = self.t.l(o, 5);
+        self.t.e(o, 5, d | LONGUEUR_PROPRE);
+        let h = self.t.l(o, 0);
+        self.t.e(o, 0, h | PERCE);
+        self.redefinir(o, self.rac[rac::A_LENGTH], n, CACHEE);
+        self.redefinir(o, self.rac[rac::S_ITER], self.rac[rac::ITER_TAB], CACHEE);
+    }
+    /// Avant d'écrire l'élément `i` d'un tableau, au-delà peut-être de sa longueur.
+    fn au_dela(&mut self, o: R, i: u32, cle: R) -> Result<(), ()> {
+        if i >= self.t.l(o, 4) {
+            if self.t.l(o, 0) & ARGS != 0 {
+                self.detacher(o);
+            } else if self.t.l(o, 5) & LONGUEUR_FIXE != 0 {
+                return Err(self.lecture_seule(cle));
+            }
+        }
         Ok(())
     }
     pub fn mettre_el_loin(&mut self, o: R, i: u32, v: V) -> Result<(), ()> {
@@ -2235,7 +2295,7 @@ impl Vm {
         }
         let (c, g) = self.proxy(f)?;
         let t = self.lire_nom(g, if nt != 0 { "construct" } else { "apply" })?;
-        if t == INDEF {
+        if t == INDEF || t == NUL {
             self.pw(bas, c);
             return self.entrer(bas, argc, dst, if nt == f { c } else { nt });
         }
@@ -2243,6 +2303,13 @@ impl Vm {
         (0..argc).for_each(|i| self.pousser(l, self.pl(bas + 2 + i)));
         let ceci = self.pl(bas + 1);
         let a = if nt != 0 { [c, l, nt] } else { [c, ceci, l] };
+        if nt != 0 {
+            let r = self.appeler(t, g, &a)?;
+            if !self.t.est_objet(r) {
+                return Err(self.erreur("TypeError: 'construct' on proxy: trap returned a non-object"));
+            }
+            return Ok(Some(r));
+        }
         self.pw(bas, t);
         self.pw(bas + 1, g);
         a.iter().enumerate().for_each(|(i, &v)| self.pw(bas + 2 + i as u32, v));
@@ -2409,10 +2476,17 @@ impl Vm {
             self.t.e(l, 0, h | ARGS);
             self.t.e(l, 1, self.rac[rac::F_ARGS]);
             // `callee` : posé seulement si le programme le nomme.
-            if nomme && dr & F_LAXE != 0 {
+            if nomme {
                 let k = self.nom("callee");
-                let f = self.cadres.last().unwrap().fon;
-                self.definir(l, k, f, CACHEE);
+                if dr & F_LAXE != 0 {
+                    let f = self.cadres.last().unwrap().fon;
+                    self.definir(l, k, f, CACHEE);
+                } else {
+                    let h = self.t.l(l, 0);
+                    self.t.e(l, 0, h | PERCE);
+                    let t = self.rac[rac::LANCEUR];
+                    objets::def_accesseur(self, l, k, (t, t), CACHEE | FIXE);
+                }
             }
         }
         l
@@ -3044,7 +3118,7 @@ impl Vm {
                     let o = g!(bb);
                     if est_ref(o) {
                         match self.t.sorte(o) {
-                            k::TAB => {
+                            k::TAB if self.t.l(o, 5) & LONGUEUR_PROPRE == 0 => {
                                 s!(a, self.t.nombre(self.t.l(o, 4) as f64));
                                 continue;
                             }
@@ -3080,7 +3154,7 @@ impl Vm {
                 op @ (Op::EcrireEl | Op::DefinirEl) => {
                     decoder!(a, bb, c);
                     let (o, x, v) = (g!(a), g!(bb), g!(c));
-                    if est_ent(x) && val_ent(x) >= 0 && est_ref(o) && self.t.l(o, 0) & (0xff | FIGE | PERCE) == k::TAB as u32 {
+                    if est_ent(x) && val_ent(x) >= 0 && est_ref(o) && self.t.l(o, 0) & (0xff | FIGE | PERCE | ARGS) == k::TAB as u32 {
                         ou!(self.mettre_el_loin(o, val_ent(x) as u32, v));
                     } else {
                         if matches!(o, INDEF | NUL) {

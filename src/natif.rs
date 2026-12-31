@@ -1150,7 +1150,6 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
     n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
-    n(IN, "restreinte", restreinte),
     // Temporal.
     n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
     // Modules.
@@ -1176,10 +1175,6 @@ fn nommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = m.t.plat(s);
     m.redefinir(f, c, s, CACHEE | crate::vm::LECTURE);
     Ok(INDEF)
-}
-fn restreinte(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let f = a(m, b, n, 0);
-    Ok(bool_v(m.restreinte(f)))
 }
 fn peut_attendre(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     Ok(bool_v(m.peut_attendre))
