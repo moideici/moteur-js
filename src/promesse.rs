@@ -102,6 +102,16 @@ pub fn enchainer_gen(m: &mut Vm, p: V, x: R) {
     let r = vals_de(m, &[ent(1), INDEF, INDEF, x]);
     suivre(m, p, r);
 }
+impl Vm {
+    /// `p.then(f, g)` sans passer par la page ; `p`, s'il n'est pas une promesse, est d'abord adopté.
+    pub fn puis(&mut self, p: V, f: V, g: V) -> Res {
+        let p = de(self, p)?;
+        let d = neuve(self);
+        let r = vals_de(self, &[ent(0), f, g, d]);
+        suivre(self, p, r);
+        Ok(d)
+    }
+}
 pub fn then(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let p = m.pl(b);
     if cellule(m, p).is_none() {

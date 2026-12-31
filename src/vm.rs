@@ -100,7 +100,12 @@ pub mod rac {
     pub const F_GENFN: usize = 137;
     pub const F_ASFN: usize = 138;
     pub const F_AGFN: usize = 139;
-    pub const N: usize = 140;
+    /// Fonction de `import()`, et objet que rend `modules.js` à sa première utilisation.
+    pub const IMPORTATEUR: usize = 140;
+    pub const MODULES: usize = 141;
+    /// Hôte des modules donné par le programme qui héberge le moteur.
+    pub const MODULES_HOTE: usize = 142;
+    pub const N: usize = 143;
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +220,8 @@ pub struct Vm {
     pub horloge: bool,
     /// Faux pour un fil qui ne doit pas s'endormir (`Atomics.wait` du fil d'une page).
     pub peut_attendre: bool,
+    /// Le lanceur sert les modules depuis le disque, à partir de ce fichier.
+    pub disque: Option<String>,
     /// Un prototype porte un indice : les trous d'un tableau ne sont plus forcément vides, et les
     /// méthodes natives, qui les sautent, laissent la place aux génériques.
     pub indices_herites: bool,
@@ -279,7 +286,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -1592,11 +1599,22 @@ impl Vm {
             k::PROXY if !self.prive(cle) => {
                 let (c, g) = self.proxy(o)?;
                 let f = self.lire(g, self.rac[rac::A_SET])?;
-                if f == INDEF {
+                if f == INDEF || f == NUL {
                     return self.ecrire_(c, cle, v, recu);
                 }
-                self.acces = (f, g, [c, cle, v, recu], 4);
-                return Ok(MARQUE);
+                let r = self.appeler(f, g, &[c, cle, v, recu])?;
+                if !self.vrai(r) {
+                    let c = self.rust_cle(cle);
+                    self.refus = true;
+                    return Err(self.erreur(&format!("TypeError: 'set' on proxy: trap returned falsish for property '{c}'")));
+                }
+                // Une propriété figée de la cible ne peut pas paraître changée.
+                if let Some((w, dr)) = objets::descripteur(self, c, cle)? {
+                    if dr & FIXE != 0 && if dr & ACCES != 0 { self.t.l(w, 3) == INDEF } else { dr & LECTURE != 0 && !objets::meme_valeur(self, v, w) } {
+                        return Err(self.erreur("TypeError: 'set' on proxy: trap returned truish for a frozen property"));
+                    }
+                }
+                return Ok(INDEF);
             }
             k::OBJ if h & GLOBAL != 0 && self.t.sorte(cle) != k::SYM => {
                 let n = self.rust(cle);
@@ -1962,7 +1980,7 @@ impl Vm {
         r
     }
     /// Réserve les positions d'un nouveau texte.
-    fn placer(&mut self, src: &str) -> u32 {
+    pub(crate) fn placer(&mut self, src: &str) -> u32 {
         let d = self.sources;
         self.sources += src.len() as u32;
         if self.garder_textes {
@@ -2812,6 +2830,24 @@ impl Vm {
                         x = self.t.l(x, 1);
                     }
                     self.t.ev(x, 2 + c, g!(a));
+                }
+                Op::LireImport => {
+                    decoder!(a, bb, c);
+                    let t = g!(bb);
+                    let x = self.t.l(t, 2 + 2 * c);
+                    let v = self.t.l(x, 2 + val_ent(self.t.l(t, 3 + 2 * c)) as usize);
+                    if v == TROU {
+                        self.erreur("ReferenceError: Cannot access variable before initialization");
+                        leve!();
+                    }
+                    s!(a, v);
+                }
+                Op::Importateur => {
+                    decoder!(a, bb, c);
+                    if self.rac[rac::IMPORTATEUR] == 0 {
+                        self.rac[rac::IMPORTATEUR] = self.fonction_native(natif::numero("modImporter"));
+                    }
+                    s!(a, self.rac[rac::IMPORTATEUR]);
                 }
                 Op::OuvrirCtx => {
                     decoder!(a, bb, c);

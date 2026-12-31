@@ -1084,6 +1084,7 @@ const MA: Sur = Dans("Math");
 /// Réservé à `base.js`.
 const IN: Sur = Dans("__interne");
 use crate::objets as ob;
+use crate::modules as md;
 use crate::vues as vu;
 /// L'ordre fait partie du format des images : ajouter à la fin, sinon changer leur numéro.
 pub static NATIFS: &[Natif] = &[
@@ -1149,6 +1150,9 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
     n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
+    // Modules.
+    n(IN, "modImporter", md::importer), n(IN, "modCompiler", md::compiler), n(IN, "modCase", md::case), n(IN, "modCellule", md::cellule), n(IN, "modLiens", md::liens),
+    n(IN, "modLire", md::lire), n(IN, "modEcrire", md::ecrire), n(IN, "modPuis", md::puis), n(IN, "modDisque", md::disque), n(IN, "modFichier", md::fichier),
 ];
 fn est_constructeur(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let f = a(m, b, n, 0);

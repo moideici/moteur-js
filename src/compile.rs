@@ -28,6 +28,26 @@ enum Lieu {
     Global(u32),
     /// À chercher d'abord dans des objets `with` (rang dans `avecs`).
     Avec(u32),
+    /// Liaison importée : (niveau du contexte du module, rang dans sa table de liens).
+    Import(u16, u16),
+}
+/// Cases réservées au début du contexte d'un module : table des liens, `export default`, `import.meta`.
+pub const CASES_MODULE: u16 = 3;
+/// Ce que la liaison doit savoir d'un module compilé.
+#[derive(Default)]
+pub struct Module {
+    /// Modules demandés : adresse écrite et type d'attribut (vide sans `with`).
+    pub requetes: Vec<(String, String)>,
+    /// Imports, dans l'ordre de la table : requête, nom importé (`None` : l'espace de noms).
+    pub imports: Vec<(u32, Option<String>)>,
+    /// Exports locaux : nom exporté, rang dans le contexte.
+    pub locaux: Vec<(String, u16)>,
+    /// Exports repris d'un autre module : nom exporté, requête, nom là-bas (`None` : l'espace de noms).
+    pub indirects: Vec<(String, u32, Option<String>)>,
+    /// `export * from`.
+    pub etoiles: Vec<u32>,
+    /// `await` au premier niveau.
+    pub attend: bool,
 }
 /// `finally` en attente : recopié à chaque sortie du bloc qu'il protège.
 #[derive(Clone, Copy)]
@@ -146,6 +166,8 @@ struct Comp<'a, 'g> {
     /// Débuts des fonctions à compiler avec des sauts longs, et de celles qui viennent de le demander.
     longues: Vec<u32>,
     trop_longues: Vec<u32>,
+    /// Adresse du module compilé, vide pour un script : celle que voit `import()`.
+    adresse: String,
 }
 
 /// Mémoire de l'arbre syntaxique, d'un bloc. Ses pages sont demandées en une fois au système : une par une,
@@ -177,16 +199,28 @@ pub fn compiler_pour(src: &str, g: &mut dyn Globales, decalage: u32, eval: Optio
     // Une fonction qui déborde des sauts courts est recompilée avec des sauts longs, elle seule.
     let mut longues = vec![];
     loop {
-        let (p, trop) = compiler_une(src, g, decalage, eval, &longues);
+        let (p, trop) = compiler_une(src, g, decalage, eval, None, &longues);
         if trop.iter().all(|x| longues.contains(x)) {
             return p;
         }
         longues.extend(trop);
     }
 }
-fn compiler_une(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, longues: &[u32]) -> (E<Programme>, Vec<u32>) {
+/// Module : `fonctions[0]` ouvre son contexte, hisse ses fonctions et rend la fermeture du corps.
+pub fn compiler_module(src: &str, adresse: &str, g: &mut dyn Globales, decalage: u32) -> E<(Programme, Module)> {
+    let mut longues = vec![];
+    loop {
+        let mut m = (adresse.to_string(), Module::default());
+        let (p, trop) = compiler_une(src, g, decalage, None, Some(&mut m), &longues);
+        if trop.iter().all(|x| longues.contains(x)) {
+            return p.map(|p| (p, m.1));
+        }
+        longues.extend(trop);
+    }
+}
+fn compiler_une(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, module: Option<&mut (String, Module)>, longues: &[u32]) -> (E<Programme>, Vec<u32>) {
     let mut trop = vec![];
-    let p = compiler_avec(src, g, decalage, eval, longues, &mut trop);
+    let p = compiler_avec(src, g, decalage, eval, module, longues, &mut trop);
     if p.as_ref().is_err_and(|e| e.ends_with(TROP_LONGUE)) {
         trop.push(0);
     }
@@ -198,10 +232,11 @@ fn saute(op: Op) -> bool {
     use Op::*;
     matches!(op, SautV | SautF | SautNul | SautPasNul | SautRien | SautPasRien | SautIndef | SautPasIndef | SautLt | SautLe | SautGt | SautGe | SautPasLt | SautPasLe | SautPasGt | SautPasGe | SautSeg | SautSne | SautSegI | SautSneI | SautEg | SautNe | SautType | SautPasType | ClesSuite | IterSuite | IterAsyncSuite)
 }
-fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, longues: &[u32], trop: &mut Vec<u32>) -> E<Programme> {
+fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&Evalue>, module: Option<&mut (String, Module)>, longues: &[u32], trop: &mut Vec<u32>) -> E<Programme> {
     let al = arene(src.len());
     let opt = oxc_parser::ParseOptions { parse_regular_expression: true, ..Default::default() };
-    let r = oxc_parser::Parser::new(&al, src, SourceType::default().with_script(true)).with_options(opt).parse();
+    let sorte = if module.is_some() { SourceType::mjs() } else { SourceType::default().with_script(true) };
+    let r = oxc_parser::Parser::new(&al, src, sorte).with_options(opt).parse();
     if let Some(e) = r.diagnostics.first() {
         return Err(format!("SyntaxError: {e}"));
     }
@@ -255,13 +290,21 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![] };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
     c.h().long = longues.contains(&0);
     for (nom, remonte, rang) in eval.iter().flat_map(|e| &e.externes) {
         c.externes.entry(nom.clone()).or_insert((niveaux - remonte, *rang));
+    }
+    if let Some(m) = module {
+        let fait = c.module(prog, &mut m.1);
+        trop.append(&mut c.trop_longues);
+        fait.map_err(|e| if e.contains("SyntaxError") { e } else { format!("non géré : {e}") })?;
+        let f = c.c.pop().unwrap().f;
+        c.p.fonctions[0] = f;
+        return Ok(c.p);
     }
     // Déclarations du script : globales.
     let racine = sc.root_scope_id();
@@ -324,6 +367,23 @@ fn vide(nom: &str, source: (u32, u32)) -> Fonction {
     Fonction { ins: vec![], consts: vec![], caches: vec![], registres: 1, params: 0, longueur: 0, drapeaux: 0, nom: nom.into(), source }
 }
 
+/// Un `await` hors de toute fonction.
+struct AttendHaut(bool);
+impl<'a> Visit<'a> for AttendHaut {
+    fn visit_await_expression(&mut self, _: &AwaitExpression<'a>) {
+        self.0 = true;
+    }
+    fn visit_for_of_statement(&mut self, e: &ForOfStatement<'a>) {
+        self.0 |= e.r#await;
+        walk::walk_for_of_statement(self, e)
+    }
+    fn visit_variable_declaration(&mut self, v: &VariableDeclaration<'a>) {
+        self.0 |= v.kind == VariableDeclarationKind::AwaitUsing;
+        walk::walk_variable_declaration(self, v)
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
 /// Variables de bloc, avec la fin de leur déclaration.
 #[derive(Default)]
 struct Declarations {
@@ -566,6 +626,13 @@ impl<'a> Comp<'a, '_> {
                 self.emet32(Op::LireGlobal, d, i);
                 d
             }
+            Lieu::Import(n, i) => {
+                let d = d.unwrap_or_else(|| self.reg());
+                let p = self.h().ctx - n;
+                self.emet(Op::LireCtx, d, p, 0);
+                self.emet(Op::LireImport, d, d, i);
+                d
+            }
             Lieu::Avec(n) => {
                 let d = d.unwrap_or_else(|| self.reg());
                 self.par_avec(n, |s, o, k| {
@@ -592,6 +659,9 @@ impl<'a> Comp<'a, '_> {
             }
             Lieu::Global(i) => {
                 self.emet32(Op::EcrireGlobal, r, i);
+            }
+            Lieu::Import(..) => {
+                self.emet(Op::ConstErreur, 0, 0, 0);
             }
         }
     }
@@ -959,6 +1029,262 @@ impl<'a> Comp<'a, '_> {
         Ok(r)
     }
 
+    // ---- modules ----
+    /// Niveau du contexte du module, si l'on compile un module.
+    fn niveau_module(&self) -> Option<u16> {
+        (!self.adresse.is_empty()).then_some(1)
+    }
+    fn module(&mut self, prog: &'a Program<'a>, m: &mut Module) -> E {
+        let racine = self.sc.root_scope_id();
+        let requete = |m: &mut Module, s: &str, w: &Option<oxc_allocator::Box<'a, WithClause<'a>>>| -> E<u32> {
+            let mut sorte = String::new();
+            let mut vus = vec![];
+            for a in w.iter().flat_map(|w| &w.with_entries) {
+                let cle = match &a.key {
+                    ImportAttributeKey::Identifier(i) => i.name.to_string(),
+                    ImportAttributeKey::StringLiteral(s) => s.value.as_str().unwrap_or_default().to_string(),
+                };
+                if vus.contains(&cle) {
+                    return Err("SyntaxError: attribut d'import répété".into());
+                }
+                if cle != "type" {
+                    return Err(format!("SyntaxError: attribut d'import inconnu : {cle}"));
+                }
+                sorte = a.value.value.as_str().unwrap_or_default().to_string();
+                vus.push(cle);
+            }
+            let r = (s.to_string(), sorte);
+            Ok(match m.requetes.iter().position(|x| *x == r) {
+                Some(i) => i as u32,
+                None => {
+                    m.requetes.push(r);
+                    m.requetes.len() as u32 - 1
+                }
+            })
+        };
+        // Imports d'abord : ils valent dans tout le module.
+        let mut importes: FxHashMap<SymbolId, (u32, Option<String>)> = Default::default();
+        let mut noms: FxHashSet<String> = Default::default();
+        for st in &prog.body {
+            let (s, w) = match st {
+                Statement::ImportDeclaration(d) => (d.source.value.as_str().unwrap_or_default(), &d.with_clause),
+                Statement::ExportFromDeclaration(d) => (d.source.value.as_str().unwrap_or_default(), &d.with_clause),
+                Statement::ExportAllDeclaration(d) => (d.source.value.as_str().unwrap_or_default(), &d.with_clause),
+                _ => continue,
+            };
+            let q = requete(m, s, w)?;
+            let Statement::ImportDeclaration(d) = st else { continue };
+            if d.phase.is_some() {
+                return Err("SyntaxError: import à une phase inconnue".into());
+            }
+            // Ni `as` ni `from` ne s'écrivent avec des échappements.
+            let entre = |a: u32, b: u32| &self.src[a as usize..b as usize];
+            let fin = d.specifiers.iter().flatten().last().map(|x| x.span().end);
+            if fin.is_some_and(|f| entre(f, d.source.span.start).contains("\\u")) {
+                return Err("SyntaxError: mot-clé échappé".into());
+            }
+            for x in d.specifiers.iter().flatten() {
+                if matches!(x, ImportDeclarationSpecifier::ImportSpecifier(x) if x.imported.span() != x.local.span && entre(x.imported.span().end, x.local.span.start).contains("\\u"))
+                    || matches!(x, ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) if entre(x.span.start, x.local.span.start).contains("\\u"))
+                {
+                    return Err("SyntaxError: mot-clé échappé".into());
+                }
+                let (l, nom) = match x {
+                    ImportDeclarationSpecifier::ImportSpecifier(x) => (&x.local, Some(x.imported.name().to_string())),
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => (&x.local, Some("default".to_string())),
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => (&x.local, None),
+                };
+                let s = l.symbol_id.get().ok_or("import sans symbole")?;
+                if self.lieux.contains_key(&s) || !noms.insert(l.name.to_string()) {
+                    return Err(format!("SyntaxError: Identifier '{}' has already been declared", l.name));
+                }
+                self.lieux.insert(s, Lieu::Import(1, m.imports.len() as u16));
+                importes.insert(s, (q, nom.clone()));
+                m.imports.push((q, nom));
+            }
+        }
+        // Toutes les variables du premier niveau vivent dans le contexte du module.
+        let mut l: Vec<SymbolId> = self.sc.iter_bindings_in(racine).filter(|x| !self.lieux.contains_key(x)).collect();
+        l.sort();
+        l.dedup();
+        if l.len() + CASES_MODULE as usize > u16::MAX as usize {
+            return Err("module trop grand".into());
+        }
+        self.emet32(Op::OuvrirCtx, 0, (l.len() + CASES_MODULE as usize) as u32);
+        self.h().ctx += 1;
+        let trou = self.imm(None, TROU);
+        self.emet(Op::EcrireCtx, trou, 0, 1);
+        for (i, &s) in l.iter().enumerate() {
+            let rang = CASES_MODULE + i as u16;
+            self.lieux.insert(s, Lieu::Ctx(1, rang));
+            let f = self.sc.symbol_flags(s);
+            if f.is_block_scoped() && !f.is_function() {
+                self.tot.insert(s);
+                self.emet(Op::EcrireCtx, trou, 0, rang);
+            }
+        }
+        // Exports.
+        let rang = |c: &Self, s: SymbolId| match c.lieux.get(&s) {
+            Some(&Lieu::Ctx(_, i)) => Ok(i),
+            _ => Err("export sans variable".to_string()),
+        };
+        for st in &prog.body {
+            match st {
+                Statement::ExportDeclaration(d) => match &d.declaration {
+                    Declaration::VariableDeclaration(x) => {
+                        let mut ids = vec![];
+                        x.declarations.iter().for_each(|x| ids.extend(x.id.get_binding_identifiers()));
+                        for i in ids {
+                            m.locaux.push((i.name.to_string(), rang(self, i.symbol_id.get().unwrap())?));
+                        }
+                    }
+                    Declaration::FunctionDeclaration(x) => {
+                        let i = x.id.as_ref().ok_or("export sans nom")?;
+                        m.locaux.push((i.name.to_string(), rang(self, i.symbol_id.get().unwrap())?));
+                    }
+                    Declaration::ClassDeclaration(x) => {
+                        let i = x.id.as_ref().ok_or("export sans nom")?;
+                        m.locaux.push((i.name.to_string(), rang(self, i.symbol_id.get().unwrap())?));
+                    }
+                    _ => return Err("SyntaxError: export inconnu".into()),
+                },
+                Statement::ExportDefaultDeclaration(d) => {
+                    let i = match &d.declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.as_ref(),
+                        ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.as_ref(),
+                        _ => None,
+                    };
+                    let r = match i {
+                        Some(i) => rang(self, i.symbol_id.get().unwrap())?,
+                        None => 1,
+                    };
+                    m.locaux.push(("default".into(), r));
+                }
+                Statement::ExportNamedDeclaration(d) => {
+                    for x in &d.specifiers {
+                        let nom = x.exported.name().to_string();
+                        let s = match &x.local {
+                            ModuleExportName::IdentifierReference(i) => i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id()),
+                            _ => None,
+                        };
+                        let s = s.ok_or_else(|| format!("SyntaxError: Export '{}' is not defined", x.local.name()))?;
+                        match importes.get(&s) {
+                            Some((q, n)) => m.indirects.push((nom, *q, n.clone())),
+                            None => m.locaux.push((nom, rang(self, s)?)),
+                        }
+                    }
+                }
+                Statement::ExportFromDeclaration(d) => {
+                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause)?;
+                    m.indirects.extend(d.specifiers.iter().map(|x| (x.exported.name().to_string(), q, Some(x.local.name().to_string()))));
+                }
+                Statement::ExportAllDeclaration(d) => {
+                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause)?;
+                    match &d.exported {
+                        Some(n) => m.indirects.push((n.name().to_string(), q, None)),
+                        None => m.etoiles.push(q),
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Fonctions hissées : en place dès la liaison, les cycles peuvent les appeler.
+        for st in &prog.body {
+            let (f, defaut) = match st {
+                Statement::FunctionDeclaration(f) => (f, false),
+                Statement::ExportDeclaration(d) => match &d.declaration {
+                    Declaration::FunctionDeclaration(f) => (f, false),
+                    _ => continue,
+                },
+                Statement::ExportDefaultDeclaration(d) => match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => (f, true),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let sauve = self.h().libre;
+            match &f.id {
+                Some(i) => {
+                    let r = self.fn_expr(f, i.name.as_str(), None)?;
+                    let l = self.lieux[&i.symbol_id.get().unwrap()];
+                    self.ecrire(l, r);
+                }
+                None if defaut => {
+                    let r = self.fn_expr(f, "default", None)?;
+                    self.ecrire(Lieu::Ctx(1, 1), r);
+                }
+                None => return Err("SyntaxError: fonction sans nom".into()),
+            }
+            self.h().libre = sauve;
+        }
+        // Le corps : une fonction fléchée, asynchrone s'il attend au premier niveau.
+        let mut a = AttendHaut(false);
+        a.visit_program(prog);
+        m.attend = a.0;
+        let num = self.p.fonctions.len();
+        self.p.fonctions.push(vide("", (prog.span.start, prog.span.end)));
+        self.ouvrir("", 0, 1, (prog.span.start, prog.span.end));
+        let h = self.h();
+        (h.fleche, h.asy) = (true, m.attend);
+        h.f.drapeaux = F_FLECHE | if m.attend { F_ASYNC } else { 0 };
+        let mut garde = None;
+        if m.attend {
+            self.emet(Op::AsyncDebut, 0, 0, 0);
+            garde = Some(self.emet(Op::Essayer, 0, 0, 0));
+            self.h().essais += 1;
+        }
+        for st in &prog.body {
+            let sauve = self.h().libre;
+            match st {
+                Statement::ImportDeclaration(_) | Statement::ExportNamedDeclaration(_) | Statement::ExportFromDeclaration(_) | Statement::ExportAllDeclaration(_) => {}
+                Statement::ExportDeclaration(d) => match &d.declaration {
+                    Declaration::VariableDeclaration(v) => self.variables(v)?,
+                    Declaration::ClassDeclaration(c) => self.declaration_classe(c)?,
+                    _ => {}
+                },
+                Statement::ExportDefaultDeclaration(d) => match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(_) => {}
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => self.declaration_classe(c)?,
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        let r = self.classe(c, "default")?;
+                        self.ecrire(Lieu::Ctx(1, 1), r);
+                    }
+                    x => {
+                        let e = x.as_expression().ok_or("SyntaxError: export par défaut")?;
+                        let r = self.nommer(e, "default", None)?;
+                        self.ecrire(Lieu::Ctx(1, 1), r);
+                    }
+                },
+                _ => self.instr(st)?,
+            }
+            // Les variables d'un `var` gardent leur registre.
+            if !matches!(st, Statement::VariableDeclaration(_)) {
+                self.h().libre = sauve;
+            }
+        }
+        self.rendre(None);
+        if let Some(g) = garde {
+            self.poser(vec![g])?;
+            let r = self.reg();
+            self.emet(Op::Attrape, r, 0, 0);
+            self.emet(Op::AsyncRejeter, r, 0, 0);
+        }
+        let f = self.c.pop().unwrap().f;
+        self.p.fonctions[num] = f;
+        let d = self.reg();
+        let k = self.constante(Constante::Fonction(num));
+        self.emet32(Op::Fermeture, d, k);
+        self.emet(Op::Rendre, d, 0, 0);
+        Ok(())
+    }
+    fn declaration_classe(&mut self, c: &'a Class<'a>) -> E {
+        let i = c.id.as_ref().unwrap();
+        let r = self.classe(c, i.name.as_str())?;
+        let l = self.lieux[&i.symbol_id.get().unwrap()];
+        self.ecrire(l, r);
+        Ok(())
+    }
+
     // ---- instructions ----
     fn instr(&mut self, s: &'a Statement<'a>) -> E {
         let sauve = self.h().libre;
@@ -1086,12 +1412,7 @@ impl<'a> Comp<'a, '_> {
                 let (d, s) = if f.r#await { (Op::IterAsync, Op::IterAsyncSuite) } else { (Op::IterDebut, Op::IterSuite) };
                 self.pour(etiq, &f.left, &f.right, &f.body, f.scope_id.get(), d, s)?
             }
-            Statement::ClassDeclaration(c) => {
-                let i = c.id.as_ref().unwrap();
-                let r = self.classe(c, i.name.as_str())?;
-                let l = self.lieux[&i.symbol_id.get().unwrap()];
-                self.ecrire(l, r);
-            }
+            Statement::ClassDeclaration(c) => self.declaration_classe(c)?,
             Statement::WithStatement(w) => {
                 let o = self.expr(&w.object)?;
                 self.emet32(Op::OuvrirCtx, 0, 1);
@@ -1595,7 +1916,7 @@ impl<'a> Comp<'a, '_> {
     /// Affectation à une variable ; une constante lève.
     fn affecter_nom(&mut self, i: &IdentifierReference, l: Lieu, r: Rg) {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
-        if s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
+        if matches!(l, Lieu::Import(..)) || s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
             self.emet(Op::ConstErreur, 0, 0, 0);
         } else {
             if let (None, Lieu::Global(n)) = (s, l) {
@@ -2816,6 +3137,35 @@ impl<'a> Comp<'a, '_> {
                     self.vers(e, a)?;
                 }
                 self.emet(Op::Appel, r, base, 1 + t.quasi.expressions.len() as u16);
+                self.h().libre = sauve;
+                r
+            }
+            Expression::ImportMeta(_) => {
+                let n = self.niveau_module().ok_or("SyntaxError: import.meta hors d'un module")?;
+                let r = self.lire(Lieu::Ctx(n, 2), d);
+                r
+            }
+            Expression::ImportExpression(x) => {
+                if x.phase.is_some() {
+                    return Err("SyntaxError: import à une phase inconnue".into());
+                }
+                let r = dest!();
+                let sauve = self.h().libre;
+                let base = self.reg();
+                let ceci = self.reg();
+                let [a, b, o] = [(); 3].map(|_| self.reg());
+                self.emet(Op::Importateur, base, 0, 0);
+                self.imm(Some(ceci), INDEF);
+                let adresse = self.adresse.clone();
+                self.texte(Some(a), &adresse);
+                self.vers(&x.source, b)?;
+                match &x.options {
+                    Some(e) => self.vers(e, o)?,
+                    None => {
+                        self.imm(Some(o), INDEF);
+                    }
+                }
+                self.emet(Op::Appel, r, base, 3);
                 self.h().libre = sauve;
                 r
             }

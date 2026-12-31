@@ -926,9 +926,27 @@ pub fn r_define(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 fn bloquer(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
     let o = a(m, b, n, 0);
-    let mut x = o;
-    while m.t.est(x, k::PROXY) {
-        x = m.t.l(x, 3);
+    let x = o;
+    if m.t.est(x, k::PROXY) {
+        if !empecher(m, x)? {
+            return Err(m.erreur("TypeError: 'preventExtensions' on proxy: trap returned falsish"));
+        }
+        if niveau > 0 {
+            for c in cles_propres(m, x)? {
+                let ecrit = niveau == 2 && descripteur(m, x, c)?.is_some_and(|d| d.1 & ACCES == 0);
+                let d = m.objet();
+                let k = m.nom("configurable");
+                m.definir(d, k, FAUX, 0);
+                if ecrit {
+                    let k = m.nom("writable");
+                    m.definir(d, k, FAUX, 0);
+                }
+                if !poser_desc(m, x, c, d)? {
+                    return Err(m.erreur("TypeError: 'defineProperty' on proxy: trap returned falsish"));
+                }
+            }
+        }
+        return Ok(o);
     }
     if !m.t.est_objet(x) {
         return Ok(o);
@@ -961,16 +979,69 @@ pub fn seal(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 pub fn prevent(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     bloquer(m, b, n, 0)
 }
+/// `[[PreventExtensions]]` : faux si le piège refuse.
+fn empecher(m: &mut Vm, o: V) -> Rs<bool> {
+    if m.t.est(o, k::PROXY) {
+        let (c, g, f) = piege(m, o, "preventExtensions")?;
+        let Some(f) = f else { return empecher(m, c) };
+        let r = m.appeler(f, g, &[c])?;
+        if !m.vrai(r) {
+            return Ok(false);
+        }
+        if extensible(m, c)? {
+            return Err(m.erreur("TypeError: 'preventExtensions' on proxy: trap returned truish but the target is extensible"));
+        }
+        return Ok(true);
+    }
+    let h = m.t.l(o, 0);
+    if m.t.est(o, k::VUE) && m.t.l(o, 6) != vues::DATAVIEW && vues::variable(m, o) {
+        return Err(m.erreur("TypeError: Cannot prevent extensions of a resizable-buffer backed TypedArray"));
+    }
+    m.t.e(o, 0, h | INEXT);
+    if m.t.sorte(o) == k::FON {
+        m.poser_nom_longueur(o);
+    }
+    Ok(true)
+}
+/// `[[IsExtensible]]`.
+fn extensible(m: &mut Vm, o: V) -> Rs<bool> {
+    if m.t.est(o, k::PROXY) {
+        let (c, g, f) = piege(m, o, "isExtensible")?;
+        let Some(f) = f else { return extensible(m, c) };
+        let r = m.appeler(f, g, &[c])?;
+        let (r, x) = (m.vrai(r), extensible(m, c)?);
+        if r != x {
+            return Err(m.erreur("TypeError: 'isExtensible' on proxy: trap result does not reflect extensibility of the target"));
+        }
+        return Ok(x);
+    }
+    Ok(m.t.l(o, 0) & INEXT == 0)
+}
 pub fn r_prevent(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let o = a(m, b, n, 0);
+    if m.t.est(o, k::PROXY) {
+        return empecher(m, o).map(bool_v);
+    }
     bloquer(m, b, n, 0)?;
     Ok(VRAI)
 }
 fn bloque(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
-    let mut o = a(m, b, n, 0);
-    while m.t.est(o, k::PROXY) {
-        o = m.t.l(o, 3);
-    }
+    let o = a(m, b, n, 0);
     if !m.t.est_objet(o) {
+        return Ok(VRAI);
+    }
+    if m.t.est(o, k::PROXY) {
+        if extensible(m, o)? {
+            return Ok(FAUX);
+        }
+        if niveau == 0 {
+            return Ok(VRAI);
+        }
+        for c in cles_propres(m, o)? {
+            if descripteur(m, o, c)?.is_some_and(|(_, d)| d & FIXE == 0 || (niveau == 2 && d & (LECTURE | ACCES) == 0)) {
+                return Ok(FAUX);
+            }
+        }
         return Ok(VRAI);
     }
     let h = m.t.l(o, 0);

@@ -150,6 +150,10 @@ pub enum Op {
     IterFermer,
     GenDebut,
     AsyncDebut,
+    /// a ← liaison c de la table de liens b.
+    LireImport,
+    /// a ← la fonction qui réalise `import()`.
+    Importateur,
     /// a ← valeur reçue à la reprise, b : valeur cédée
     Ceder,
     Attendre,

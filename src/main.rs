@@ -1,5 +1,5 @@
 //! moteur-js [--charger image] fichier.js… [--appeler nom] [--sauver image] [--depot dossier] [--memoire] [--attendre]
-use moteur_js::{image, vm::Vm};
+use moteur_js::{image, vm::{rac, Vm}};
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ fn main() {
     let mut i = 0;
     // Options qui valent pour le fichier suivant.
     let mut strict = false;
+    let mut module = false;
     let echec = |e: String| -> ! {
         println!("ERR {e}");
         std::process::exit(1)
@@ -49,6 +50,7 @@ fn main() {
             // Hôte de test262 : `$262`.
             "--test262" => m.get_or_insert_with(Vm::new).global_test262(),
             "--strict" => strict = true,
+            "--module" => module = true,
             "--sans-attente" => m.get_or_insert_with(Vm::new).peut_attendre = false,
             "--memoire" => {
                 let m = m.as_mut().unwrap();
@@ -76,11 +78,19 @@ fn main() {
                 }
                 let m = m.get_or_insert_with(Vm::new);
                 m.garder_textes = true;
-                if let Err(e) = m.executer(&s) {
-                    echec(e)
-                }
+                let chemin = std::path::absolute(f).map_or_else(|_| f.to_string(), |p| p.to_string_lossy().into_owned());
+                m.disque = Some(chemin.clone());
+                let module = std::mem::take(&mut module);
+                let r = if module { m.executer_module(&chemin) } else { m.executer(&s) };
+                let p = r.unwrap_or_else(|e| echec(e));
                 m.depot.iter_mut().for_each(|d| d.ecrire());
+                // La promesse d'un module reste une racine : son rejet est l'échec du fichier.
+                m.rac[rac::HOTE] = if module { p } else { moteur_js::tas::INDEF };
                 m.vider_taches().iter().for_each(|e| println!("{e}"));
+                let p = m.rac[rac::HOTE];
+                if let Some((2, v, _)) = moteur_js::promesse::etat(m, p) {
+                    echec(m.decrire(v))
+                }
                 m.non_geres.drain(..).for_each(|e| eprintln!("non géré : {e}"));
             }
         }

@@ -13,3 +13,4 @@ pub mod texte;
 pub mod image;
 pub mod depot;
 pub mod grand;
+pub mod modules;
