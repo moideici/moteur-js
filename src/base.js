@@ -876,6 +876,16 @@
   });
 
   // ---- ensembles ----
+  // `Temporal` : rien n'est évalué tant qu'aucune page n'y touche.
+  {
+    let charge;
+    const charger = () => charge || (charge = N.temporal()(N.fuseau, N.decalage));
+    const poser = (v) => Object.defineProperty(globalThis, 'Temporal', { value: v, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, 'Temporal', { configurable: true, enumerable: false,
+      get() { const v = charger()[0]; poser(v); return v; }, set(v) { poser(v); } });
+    const { toTemporalInstant } = { toTemporalInstant() { return charger()[1].call(this); } };
+    Object.defineProperty(Date.prototype, 'toTemporalInstant', { value: toTemporalInstant, writable: true, enumerable: false, configurable: true });
+  }
   for (const C of [Map, Set]) N.nommer(Object.getOwnPropertyDescriptor(C.prototype, 'size').get, 'get size');
   // ---- expressions régulières (les méthodes de `String` font ce travail elles-mêmes tant que rien n'est changé) ----
   {
