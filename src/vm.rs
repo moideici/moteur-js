@@ -3875,6 +3875,11 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (o, x, f) = (g!(a), g!(bb), g!(c & 0x7fff));
                     let x = ou!(self.cle(x));
+                    // `static ['prototype']()` : la propriété d'une classe n'est pas redéfinissable.
+                    if x == self.rac[rac::A_PROTOTYPE] && self.t.est(o, k::FON) {
+                        self.erreur("TypeError: Classes may not have a static property named 'prototype'");
+                        leve!();
+                    }
                     let dr = if c & 0x8000 != 0 { 0 } else { CACHEE };
                     if val_ent(self.t.l(self.t.l(f, 3), 5)) as u32 & F_METHODE != 0 {
                         self.t.ev(f, 7, o);

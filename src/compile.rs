@@ -167,6 +167,8 @@ struct Comp<'a, 'g> {
     /// Position du script dans les scripts déjà chargés.
     decalage: u32,
     etiquette: Option<String>,
+    /// Noms propres des expressions de fonction rencontrées.
+    soi: FxHashSet<SymbolId>,
     restes: (u16, u16),
     /// Sauts des `?.` en cours, par chaîne.
     chaines: Vec<Vec<usize>>,
@@ -367,7 +369,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -1273,6 +1275,7 @@ impl<'a> Comp<'a, '_> {
     fn fn_expr(&mut self, f: &'a Function<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
         let propre = if f.is_expression() { f.id.as_ref().and_then(|i| i.symbol_id.get()) } else { None };
         let propre = propre.filter(|&s| self.sc.get_resolved_references(s).next().is_some());
+        self.soi.extend(propre);
         self.fonction(nom, f.scope_id.get().unwrap(), &f.params, &f.body.as_ref().ok_or("sans corps")?.statements, None, false, propre, f.span, (f.generator, f.r#async), d)
     }
 
@@ -2225,6 +2228,11 @@ impl<'a> Comp<'a, '_> {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
         if matches!(l, Lieu::Import(..)) || s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
             self.emet(Op::ConstErreur, 0, 0, 0);
+        } else if s.is_some_and(|s| self.soi.contains(&s)) {
+            // Le nom d'une expression de fonction ne se réaffecte pas : ignoré, ou erreur en mode strict.
+            if self.c.last().is_some_and(|c| c.f.drapeaux & F_LAXE == 0) {
+                self.emet(Op::ConstErreur, 0, 0, 0);
+            }
         } else {
             if let (None, Lieu::Global(n)) = (s, l) {
                 if self.c.last().is_some_and(|c| c.f.drapeaux & F_LAXE == 0) {

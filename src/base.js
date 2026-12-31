@@ -1312,7 +1312,7 @@
   const Promise = class Promise extends class {} {
     constructor(f) {
       if (typeof f !== 'function') throw new TypeError(`Promise resolver ${String(f)} is not a function`);
-      const [p, r, j] = N.promesse(new.target.prototype);
+      const t = N.promesse(new.target.prototype), p = t[0], r = t[1], j = t[2];
       try { f(r, j); } catch (e) { j(e); }
       return p;
     }
@@ -1386,7 +1386,7 @@
   marque(FA, 'AsyncGenerator');
   const etats = new WeakMap();
   const avancer = (e) => {
-    const [f, v, c] = e.file[0];
+    const x = e.file[0], f = x[0], v = x[1], c = x[2];
     const pas = (f, v) => {
       let r;
       try { r = f.call(e.g, v); } catch (x) { return fin(() => c.reject(x)); }

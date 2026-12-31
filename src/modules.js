@@ -73,7 +73,7 @@
     let restent = 0;
     const suivre = () => {
       while (attentes.length > 0) {
-        const [p, m, i] = attentes.shift();
+        const a = attentes.shift(), p = a[0], m = a[1], i = a[2];
         restent++;
         puis(p, (d) => {
           restent--;
