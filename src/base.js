@@ -876,6 +876,13 @@
   });
 
   // ---- ensembles ----
+  // `f.caller` et `f.arguments` lèvent, sauf sur une fonction ordinaire non stricte (qui n'en a pas).
+  {
+    const acces = { get caller() { if (N.restreinte(this)) throw new TypeError("'caller' and 'arguments' are restricted"); return undefined; }, set caller(v) { if (N.restreinte(this)) throw new TypeError("'caller' and 'arguments' are restricted"); } };
+    const d = Object.getOwnPropertyDescriptor(acces, 'caller');
+    Object.defineProperty(Function.prototype, 'caller', { get: d.get, set: d.set, enumerable: false, configurable: true });
+    Object.defineProperty(Function.prototype, 'arguments', { get: d.get, set: d.set, enumerable: false, configurable: true });
+  }
   // `Temporal` : rien n'est évalué tant qu'aucune page n'y touche.
   {
     let charge;
@@ -1287,6 +1294,35 @@
     try { const res = fonction(this.resolve); for (const v of l) { const k = i++; let vu = false; reste++; r[k] = undefined; const une = (f) => (x) => { if (vu) return; vu = true; f(r, k, x); fini(); }; res.call(this, v).then(chaque.oui ? une(chaque.oui) : c.resolve, chaque.non ? une(chaque.non) : c.reject); } fini(); } catch (e) { c.reject(e); }
     return c.promise;
   };
+  // `Promise.allKeyed` : comme `all`, sur les propriétés énumérables d'un objet.
+  const parCle = (chaque) => {
+    const { m } = { m(o) {
+      const c = capacite(this), noms = [], r = []; let reste = 1;
+      const fini = () => {
+        if (--reste !== 0) return;
+        const res = Object.create(null);
+        for (let i = 0; i < noms.length; i++) Object.defineProperty(res, noms[i], { value: r[i], writable: true, enumerable: true, configurable: true });
+        chaque.fin(c, res);
+      };
+      try {
+        const res = fonction(this.resolve);
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) throw new TypeError('Promise.allKeyed: not an object');
+        for (const k of Reflect.ownKeys(o)) {
+          const d = Reflect.getOwnPropertyDescriptor(o, k);
+          if (d === undefined || !d.enumerable) continue;
+          const i = noms.length; let vu = false;
+          noms.push(k); r.push(undefined);
+          const v = o[k];
+          reste++;
+          const une = (f) => (x) => { if (vu) return; vu = true; r[i] = f(x); fini(); };
+          res.call(this, v).then(une(chaque.oui), chaque.non ? une(chaque.non) : c.reject);
+        }
+        fini();
+      } catch (e) { c.reject(e); }
+      return c.promise;
+    } };
+    return m;
+  };
   mettre(PP, {
     constructor: Promise,
     catch(f) { return this.then(undefined, f); },
@@ -1301,6 +1337,8 @@
     all: collectif({ oui: (r, k, v) => { r[k] = v; }, fin: (c, r) => c.resolve(r) }),
     allSettled: collectif({ oui: (r, k, value) => { r[k] = { status: 'fulfilled', value }; }, non: (r, k, reason) => { r[k] = { status: 'rejected', reason }; }, fin: (c, r) => c.resolve(r) }),
     any: collectif({ non: (r, k, e) => { r[k] = e; }, fin: (c, r) => c.reject(new Agrege(r, 'All promises were rejected')) }),
+    allKeyed: parCle({ oui: (v) => v, fin: (c, r) => c.resolve(r) }),
+    allSettledKeyed: parCle({ oui: (value) => ({ status: 'fulfilled', value }), non: (reason) => ({ status: 'rejected', reason }), fin: (c, r) => c.resolve(r) }),
     race(l) { const c = capacite(this); try { for (const v of l) this.resolve(v).then(c.resolve, c.reject); } catch (e) { c.reject(e); } return c.promise; },
   });
 

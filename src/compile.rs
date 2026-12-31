@@ -1050,7 +1050,8 @@ impl<'a> Comp<'a, '_> {
             if va.0 {
                 self.h().f.drapeaux |= F_ARGUMENTS;
                 let r = self.reg();
-                self.emet(Op::Arguments, r, 0, 0);
+                let nomme = self.src.contains("callee");
+                self.emet(Op::Arguments, r, 0, nomme as u16);
                 args = Some(r);
                 partage = va.1;
             }

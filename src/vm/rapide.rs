@@ -654,7 +654,7 @@ ops! {$ m pc r b e i a bb c;
         t.set_len(t.len() - a)
     }
     #[inline(never)] lent arguments<R: bool> {
-        let v = (*m).arguments(a, if R { bb as u32 } else { 0 }, R);
+        let v = (*m).arguments(a, if R { bb as u32 } else { 0 }, R, !R && c != 0);
         s!(a, v)
     }
     #[inline(never)] lent dans {

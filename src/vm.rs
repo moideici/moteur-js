@@ -2032,6 +2032,18 @@ impl Vm {
         let code = self.t.l(f, 3);
         est_ent(code) && (val_ent(code) as u32) < HOTES && natif::NATIFS[val_ent(code) as usize].nom == "eval"
     }
+    /// Fonction dont `caller` et `arguments` lèvent : tout sauf une fonction ordinaire non stricte.
+    pub(crate) fn restreinte(&self, f: V) -> bool {
+        if !self.t.est(f, k::FON) {
+            return true;
+        }
+        let code = self.t.l(f, 3);
+        if est_ent(code) {
+            return false;
+        }
+        let dr = val_ent(self.t.l(code, 5)) as u32;
+        dr & F_LAXE == 0 || dr & (F_FLECHE | F_METHODE | F_GEN | F_ASYNC | F_CLASSE) != 0
+    }
     /// L'appelant du natif en cours est-il du code strict ?
     pub(crate) fn appelant_strict(&self) -> bool {
         self.cadres.last().is_some_and(|c| val_ent(self.t.l(c.code, 5)) as u32 & F_LAXE == 0)
@@ -2373,7 +2385,7 @@ impl Vm {
     }
     /// Tableau `arguments`, ou `...reste` à partir du rang `de`, rangé ensuite dans le registre `a`.
     #[inline(never)]
-    fn arguments(&mut self, a: usize, de: u32, reste: bool) -> V {
+    fn arguments(&mut self, a: usize, de: u32, reste: bool, nomme: bool) -> V {
         let h = *self.cadres.last().unwrap();
         let regs = val_ent(self.t.l(h.code, 4)) as u32;
         let np = regs >> 16 & 0xff;
@@ -2396,6 +2408,12 @@ impl Vm {
             let h = self.t.l(l, 0);
             self.t.e(l, 0, h | ARGS);
             self.t.e(l, 1, self.rac[rac::F_ARGS]);
+            // `callee` : posé seulement si le programme le nomme.
+            if nomme && dr & F_LAXE != 0 {
+                let k = self.nom("callee");
+                let f = self.cadres.last().unwrap().fon;
+                self.definir(l, k, f, CACHEE);
+            }
         }
         l
     }
@@ -3527,7 +3545,7 @@ impl Vm {
                 }
                 Op::Arguments | Op::Reste => {
                     decoder!(a, bb, c);
-                    s!(a, self.arguments(a, bb as u32, i as u16 == Op::Reste as u16));
+                    s!(a, self.arguments(a, bb as u32, i as u16 == Op::Reste as u16, c != 0));
                 }
                 Op::ClesDebut => {
                     decoder!(a, bb, c);
@@ -3617,8 +3635,13 @@ impl Vm {
                     let (o, n) = (g!(a), g!(a + 1));
                     if !est_ent(n) && n != FAUX {
                         let avant = self.rac[rac::LEVE];
-                        let f = self.lire(o, self.rac[rac::A_RETURN]).and_then(|f| if matches!(f, INDEF | NUL) { Ok(INDEF) } else { self.appeler(f, o, &[]) });
-                        if c == 0 { ou!(f); } else { self.rac[rac::LEVE] = avant; }
+                        let f = self.lire(o, self.rac[rac::A_RETURN]).and_then(|f| if matches!(f, INDEF | NUL) { Ok(None) } else { self.appeler(f, o, &[]).map(Some) });
+                        if c != 0 {
+                            self.rac[rac::LEVE] = avant;
+                        } else if ou!(f).is_some_and(|r| !self.t.est_objet(r)) {
+                            self.erreur("TypeError: iterator.return() did not return an object");
+                            leve!();
+                        }
                     }
                 }
                 Op::IterAsync => {

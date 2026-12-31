@@ -152,7 +152,11 @@ pub fn mettre(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     if i < 0 {
         return Ok(poser(m, o, borner(v.first().copied().unwrap_or(f64::NAN))));
     }
-    let t = if t.is_nan() && i == 0 { 0.0 } else { t };
+    // Date invalide : seule l'année la rétablit ; sinon rien n'est écrit.
+    if t.is_nan() && i != 0 {
+        return Ok(m.t.nombre(f64::NAN));
+    }
+    let t = if t.is_nan() { 0.0 } else { t };
     let c = champs(if u == VRAI { t } else { t + decalage(t) });
     // Le jour de la semaine ne se règle pas : les rangs suivants sont décalés d'un.
     let mut c = [c[0], c[1], c[2], c[4], c[5], c[6], c[7]];
