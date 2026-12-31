@@ -6,7 +6,7 @@
   const PO = Object.prototype, PT = Array.prototype;
   // Symboles bien connus que le moteur ne crée pas lui-même.
   const bienConnus = ['match', 'matchAll', 'replace', 'search', 'split', 'species', 'isConcatSpreadable', 'unscopables', 'dispose', 'asyncDispose'];
-  for (let i = 0; i < bienConnus.length; i++) if (!Symbol[bienConnus[i]]) Object.defineProperty(Symbol, bienConnus[i], { value: N.sym('Symbol.' + bienConnus[i]) });
+  for (let i = 0; i < bienConnus.length; i++) if (!Symbol[bienConnus[i]]) Object.defineProperty(Symbol, bienConnus[i], { value: N.connu(i, 'Symbol.' + bienConnus[i]) });
   N.racine('unscopables', Symbol.unscopables);
   const marque = (o, n) => Object.defineProperty(o, T, { value: n, configurable: true });
   const fonction = (f) => { if (typeof f !== 'function') throw new TypeError(`${String(f)} is not a function`); return f; };
@@ -48,7 +48,11 @@
     N.nommer(d.set, 'set ' + (typeof cle === 'symbol' ? '[' + cle.description + ']' : cle));
     Object.defineProperty(porteur, cle, { get: d.get, set: d.set, enumerable: false, configurable: true });
   };
-  function Iterator() { if (!new.target || new.target === Iterator) throw new TypeError('Abstract class Iterator not directly constructable'); }
+  function Iterator() {
+    const nt = new.target;
+    if (!nt || nt === Iterator) throw new TypeError('Abstract class Iterator not directly constructable');
+    if (Object.getPrototypeOf(this) === N.pendant(nt, Object.prototype)) Object.setPrototypeOf(this, N.pendant(nt, Iterator).prototype);
+  }
   Object.defineProperty(Iterator, 'prototype', { value: PI, writable: false });
   reglable(PI, 'constructor', () => Iterator);
   reglable(PI, T, () => 'Iterator');
@@ -801,7 +805,7 @@
     for (const e of errors) liste[liste.length] = e;
     poser('errors', liste);
     // Un `new.target` sans prototype objet : celui d'ici, et non celui d'`Error`.
-    if (new.target !== undefined && Object.getPrototypeOf(o) === Error.prototype) Object.setPrototypeOf(o, Agrege.prototype);
+    if (new.target !== undefined && Object.getPrototypeOf(o) === N.pendant(new.target, Error.prototype)) Object.setPrototypeOf(o, N.pendant(new.target, Agrege.prototype));
     return o;
   };
   Object.setPrototypeOf(Agrege, Error);
@@ -911,7 +915,11 @@
   const ABS = {};
   const classe = (nom, C) => { marque(C.prototype, nom); return C; };
   // `new.target.prototype` n'est pas un objet : le repli est le prototype de la classe, pas `Object.prototype`.
-  const repli = (o, C, cible) => { if (cible !== C && Object.getPrototypeOf(o) === Object.prototype && cible.prototype !== Object.prototype) Object.setPrototypeOf(o, C.prototype); };
+  const repli = (o, C, cible) => {
+    if (cible === C) return;
+    const base = N.pendant(cible, Object.prototype);
+    if (Object.getPrototypeOf(o) === base && cible.prototype !== base) Object.setPrototypeOf(o, N.pendant(cible, C.prototype));
+  };
   const remplirCollection = (cible, source, ajout, paires) => {
     if (source === undefined || source === null) return;
     const f = cible[ajout];
@@ -1034,7 +1042,19 @@
   // les redéfinit avec la langue de la page.
   {
     let charge;
-    const charger = () => charge || (charge = intact(() => N.intl()({ tard: N.intlTard, fus: N.intlFus, fusici: N.intlIci }, { langue: () => 'en-US' }, undefined, globalThis)));
+    const module = () => charge || (charge = intact(() => N.isoleJs()({ connu: N.connu, isole: N.isole, partage: N.partage, isoleCompiler: N.isoleCompiler })));
+    class ShadowRealm {
+      constructor() { module().creer(this); }
+      evaluate(sourceText) { return module().evaluate(this, sourceText); }
+      importValue(specifier, exportName) { return module().importValue(this, specifier, exportName); }
+    }
+    marque(ShadowRealm.prototype, 'ShadowRealm');
+    Object.defineProperty(ShadowRealm, N.connu(15, 'isole'), { get: () => module().ici });
+    Object.defineProperty(globalThis, 'ShadowRealm', { value: ShadowRealm, writable: true, enumerable: false, configurable: true });
+  }
+  {
+    let charge;
+    const charger = () => charge || (charge = intact(() => N.intl()({ pendant: N.pendant, tard: N.intlTard, fus: N.intlFus, fusici: N.intlIci }, { langue: () => 'en-US' }, undefined, globalThis)));
     const poser = (v) => Object.defineProperty(globalThis, 'Intl', { value: v, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(globalThis, 'Intl', { configurable: true, enumerable: false, get() { const v = charger().Intl; poser(v); return v; }, set(v) { poser(v); } });
     const mettreLocale = (P, k, f) => Object.defineProperty(P, k, { value: f, writable: true, enumerable: false, configurable: true });
@@ -1351,7 +1371,7 @@
     const o = construireErreur(Error, message === undefined ? [] : [`${message}`], new.target);
     creerPropriete(o, 'error', { __proto__: null, value: error, writable: true, enumerable: false, configurable: true });
     creerPropriete(o, 'suppressed', { __proto__: null, value: suppressed, writable: true, enumerable: false, configurable: true });
-    if (new.target !== undefined && Object.getPrototypeOf(o) === Error.prototype) Object.setPrototypeOf(o, SuppressedError.prototype);
+    if (new.target !== undefined && Object.getPrototypeOf(o) === N.pendant(new.target, Error.prototype)) Object.setPrototypeOf(o, N.pendant(new.target, SuppressedError.prototype));
     return o;
   };
   const construireErreur = Reflect.construct;
@@ -1464,7 +1484,7 @@
   const Promise = class Promise extends class {} {
     constructor(f) {
       if (typeof f !== 'function') throw new TypeError(`Promise resolver ${String(f)} is not a function`);
-      const t = N.promesse(new.target.prototype), p = t[0], r = t[1], j = t[2];
+      const voulu = new.target.prototype, t = N.promesse(estObj(voulu) ? voulu : N.pendant(new.target, PP)), p = t[0], r = t[1], j = t[2];
       try { f(r, j); } catch (e) { j(e); }
       return p;
     }
@@ -1600,7 +1620,12 @@
   // ---- constructeurs de fonctions asynchrones et génératrices ----
   const evaluer = eval;
   const sorte = (nom, mot, racine, propre) => {
-    const F = { [nom]: function (...a) { const corps = a.length ? a.pop() : ''; return evaluer(`(${mot} anonymous(${a.join(',')}\n) {\n${corps}\n})`); } }[nom];
+    const F = { [nom]: function (...a) {
+      const corps = a.length ? a.pop() : '', f = evaluer(`(${mot} anonymous(${a.join(',')}\n) {\n${corps}\n})`), nt = new.target;
+      // Sous-classe, ou `Reflect.construct` avec un autre `new.target`.
+      if (nt !== undefined && nt !== F) { const p = nt.prototype; Object.setPrototypeOf(f, estObj(p) ? p : N.pendant(nt, P)); }
+      return f;
+    } }[nom];
     const P = Object.create(Function.prototype);
     Object.defineProperty(F, 'prototype', { value: P, writable: false });
     Object.defineProperty(F, 'length', { value: 1, configurable: true });
@@ -1758,7 +1783,7 @@
   // Longueur d'un tableau typé utilisable : ni détaché, ni hors des limites.
   const valide = (o) => { const g = vueInfo(o, 0); if (g === undefined || g === 12) throw new TypeError('this is not a typed array'); const n = vueInfo(o, 4); if (n < 0) throw new TypeError('TypedArray is detached or out of bounds'); return n; };
   const modifiable = (o) => { const n = valide(o); if (tamponInfo(vueInfo(o, 1), 2) & IMMUABLE) throw new TypeError('buffer is immutable'); return n; };
-  const protoDe = (nt, defaut) => { const p = nt.prototype; return estObjet(p) ? p : defaut; };
+  const protoDe = (nt, defaut) => { const p = nt.prototype; return estObjet(p) ? p : N.pendant(nt, defaut); };
   const allouer = (proto, g, n) => vue(proto, neufTampon(n * OCTETS[g], -1, 0), 0, n, g);
   const contenu = (v, g) => grand(g) ? enBig(64, v) : +v;
   function TypedArray() { throw new TypeError('Abstract class TypedArray not directly constructable'); }

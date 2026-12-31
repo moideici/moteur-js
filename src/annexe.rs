@@ -120,6 +120,46 @@ impl<'a> Visit<'a> for Releve<'a, 'a> {
     }
 }
 
+/// Annexe B.3.4 : `if (x) function f() {}` se comporte comme `if (x) { function f() {} }`. Le texte est
+/// d'abord parcouru : l'arbre n'est retouché que si cette forme peut s'y trouver.
+pub fn peut_entourer(src: &str) -> bool {
+    src.match_indices("function").any(|(i, _)| {
+        let avant = src[..i].trim_end();
+        avant.ends_with(')') || avant.ends_with("else")
+    })
+}
+pub struct Entourer<'a> {
+    pub al: &'a oxc_allocator::Allocator,
+    pub b: oxc_ast::builder::AstBuilder<'a>,
+    pub strict: bool,
+}
+impl<'a> oxc_ast_visit::VisitMut<'a> for Entourer<'a> {
+    fn visit_function(&mut self, f: &mut Function<'a>, flags: ScopeFlags) {
+        let avant = self.strict;
+        self.strict |= f.body.as_ref().is_some_and(|b| b.directives.iter().any(|d| d.directive == "use strict"));
+        oxc_ast_visit::walk_mut::walk_function(self, f, flags);
+        self.strict = avant;
+    }
+    fn visit_class(&mut self, c: &mut Class<'a>) {
+        let avant = std::mem::replace(&mut self.strict, true);
+        oxc_ast_visit::walk_mut::walk_class(self, c);
+        self.strict = avant;
+    }
+    fn visit_if_statement(&mut self, x: &mut IfStatement<'a>) {
+        oxc_ast_visit::walk_mut::walk_if_statement(self, x);
+        if self.strict {
+            return;
+        }
+        for s in std::iter::once(&mut x.consequent).chain(&mut x.alternate) {
+            if let Statement::FunctionDeclaration(f) = s {
+                let span = f.span;
+                let ancien = std::mem::replace(s, Statement::new_empty_statement(span, &self.b));
+                *s = Statement::new_block_statement(span, oxc_allocator::Vec::from_array_in([ancien], &self.al), &self.b);
+            }
+        }
+    }
+}
+
 fn dans(sc: &Scoping, mut s: ScopeId, bloc: ScopeId) -> bool {
     loop {
         if s == bloc {

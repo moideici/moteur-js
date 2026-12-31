@@ -282,4 +282,6 @@ pub struct Programme {
     pub fonctions: Vec<Fonction>,
     pub noms: Vec<String>,
     pub non_geres: Vec<String>,
+    /// Eval global : noms que le code déclare sur l'objet global, et s'il s'agit de fonctions.
+    pub declare: Vec<(String, bool)>,
 }

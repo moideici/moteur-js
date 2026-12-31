@@ -85,7 +85,7 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
         return l;
     }
     if m.t.l(o, 0) & GLOBAL != 0 {
-        let g = m.rac[rac::GLOB];
+        let g = m.glob_de(o);
         for (i, s) in m.noms.clone().iter().enumerate() {
             if m.t.l(g, 2 + i) != TROU {
                 l.push((m.nom(s), if (i as i32) < val_ent(m.rac[rac::N_BASE]) { CACHEE } else { 0 }));
@@ -493,7 +493,7 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
             if m.t.l(o, 0) & GLOBAL != 0 && m.t.sorte(c) != k::SYM && (dr != 0 || m.case(m.t.l(o, 1), c).is_some()) {
                 let n = m.rust(c);
                 let i = m.index(&n);
-                m.t.e(m.rac[rac::GLOB], 2 + i as usize, TROU);
+                m.t.e(m.glob_de(o), 2 + i as usize, TROU);
             }
             m.redefinir(o, c, v, dr)
         }
@@ -536,7 +536,7 @@ pub fn def_accesseur(m: &mut Vm, o: R, c: R, (g, s): (V, V), dr: u32) {
     if m.t.l(o, 0) & GLOBAL != 0 && m.t.sorte(c) != k::SYM {
         let n = m.rust(c);
         let i = m.index(&n);
-        m.t.e(m.rac[rac::GLOB], 2 + i as usize, TROU);
+        m.t.e(m.glob_de(o), 2 + i as usize, TROU);
     }
     m.redefinir(o, c, p, dr | ACCES);
 }
@@ -783,7 +783,8 @@ pub fn iterer(m: &mut Vm, o: V) -> Rs<(V, V)> {
         return Ok((c, ent(0)));
     }
     let n = m.lire(x, m.rac[rac::A_NEXT])?;
-    Ok((x, n))
+    // Un entier marque le parcours direct : un `next` qui en est un n'est qu'une valeur inappelable.
+    Ok((x, if est_ent(n) { INDEF } else { n }))
 }
 fn parcours(m: &mut Vm, x: V) -> Option<R> {
     if !m.t.est(x, k::OBJ) {
@@ -1514,6 +1515,11 @@ pub fn bind(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     l.extend((1..n).map(|i| a(m, b, n, i)));
     let d = vals_de(m, &l);
     let r = m.fonction_liee(numero("\0liee"), d);
+    // Son prototype est celui de la fonction liée.
+    let p = m.proto_de(f);
+    if p != m.rac[rac::P_FON] {
+        m.changer_proto(r, p);
+    }
     // `length` : celle, propre et numérique, de la fonction liée, moins les arguments fournis.
     let l = if m.a_propre(f, m.rac[rac::A_LENGTH]) { m.lire(f, m.rac[rac::A_LENGTH])? } else { ent(0) };
     let l = match m.reel_de(l) {

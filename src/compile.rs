@@ -125,6 +125,7 @@ struct Cadre<'a> {
     /// En train d'évaluer les paramètres ; l'un d'eux s'appelle-t-il `arguments` ?
     en_params: bool,
     params_arguments: bool,
+    noms_params: Vec<String>,
     /// Où les fléchées lisent `new.target`.
     nouv_cible: Option<Lieu>,
     /// Fonction trop longue pour des sauts sur 16 bits : chacun en passe par un saut sur 32 bits.
@@ -318,7 +319,13 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
     if let Some(e) = r.diagnostics.iter().find(|e| !permis(&e.to_string())) {
         return Err(format!("SyntaxError: {e}"));
     }
-    let prog = al.alloc(r.program);
+    let mut prog = r.program;
+    if module.is_none() && crate::annexe::peut_entourer(src) {
+        let strict = prog.directives.iter().any(|d| d.directive == "use strict");
+        let b = oxc_ast::builder::AstBuilder::from_program(&al, &prog);
+        oxc_ast_visit::VisitMut::visit_program(&mut crate::annexe::Entourer { al: &al, b, strict }, &mut prog);
+    }
+    let prog = al.alloc(prog);
     if eval.is_some() {
         let mut v = Interdits::default();
         v.visit_program(prog);
@@ -384,7 +391,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
         }
     }
     let terminaux = g.appels_terminaux() || terminaux::demandes(&prog.directives);
-    let mut c = Comp { terminaux, sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { terminaux, sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![], declare: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -452,6 +459,9 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             }
             let i = c.g.index(sc.symbol_name(sy));
             c.lieux.insert(sy, Lieu::Global(i));
+            if eval.is_some() && !sc.symbol_flags(sy).is_block_scoped() {
+                c.p.declare.push((nom.to_string(), hautes.contains(&sy)));
+            }
             if !sc.symbol_flags(sy).is_block_scoped() {
                 // Déclarée par un script : non configurable. Par un `eval` : effaçable.
                 c.emet32(Op::GlobalVar, u16::from(eval.is_none()) | if hautes.contains(&sy) { 2 } else { 0 }, i);
@@ -479,7 +489,11 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             c.poser(vec![j])?;
             c.h().libre = sauve;
         }
-        let r = c.imm(None, INDEF);
+        // Une chaîne du prologue (`eval('"x"')`) est aussi une valeur.
+        let r = match prog.directives.last().filter(|d| d.directive != "use strict") {
+            Some(d) => c.texte_js(None, &d.expression.value),
+            None => c.imm(None, INDEF),
+        };
         c.declarer(Some(racine), &[]);
         c.h().valeur = Some(r);
         let fait = c.corps(&prog.body);
@@ -495,6 +509,10 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             Some(e)
         }
         _ => {
+            if let (true, None, Some(d)) = (eval.is_none(), prog.body.first(), prog.directives.last().filter(|d| d.directive != "use strict")) {
+                let r = c.texte_js(None, &d.expression.value);
+                c.emet(Op::Rendre, r, 0, 0);
+            }
             c.corps(corps).map_err(|e| format!("non géré : {e}"))?;
             None
         }
@@ -694,7 +712,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], ressource: 0, f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
+        self.c.push(Cadre { finals: vec![], ressource: 0, f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, noms_params: vec![], nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -884,6 +902,8 @@ impl<'a> Comp<'a, '_> {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
         match s {
             Some(s) => self.lieux.get(&s).copied().ok_or_else(|| format!("variable {} inconnue", i.name)),
+            // Sans déclaration, `arguments` est celui de la fonction, ou de celle qui entoure une fléchée.
+            None if i.name == "arguments" && self.c.iter().rev().find(|c| !c.fleche).and_then(|c| c.arguments).is_some() => Ok(self.c.iter().rev().find(|c| !c.fleche).and_then(|c| c.arguments).unwrap()),
             None => Ok(match self.externes.get(i.name.as_str()) {
                 Some(&(n, r)) => Lieu::Ctx(n, r),
                 None => Lieu::Global(self.g.index(&i.name)),
@@ -1161,6 +1181,7 @@ impl<'a> Comp<'a, '_> {
         }
         self.h().en_params = true;
         self.h().params_arguments = simples.iter().any(|x| self.sc.symbol_name(x.0) == "arguments");
+        self.h().noms_params = simples.iter().map(|x| self.sc.symbol_name(x.0).to_string()).collect();
         for (i, p) in params.items.iter().enumerate() {
             let r = i as u16 + 1;
             // Lu trop tôt par un défaut : il ne quitte la zone morte qu'ici.
@@ -3196,6 +3217,10 @@ impl<'a> Comp<'a, '_> {
         if self.c.last().is_some_and(|c| c.en_params && (!c.fleche || c.params_arguments)) {
             l.push("\u{7}arguments".to_string());
         }
+        // Ni les paramètres.
+        if let Some(c) = self.c.last().filter(|c| c.en_params) {
+            l.extend(c.noms_params.iter().map(|n| format!("\u{7}{n}")));
+        }
         while let Some(x) = s.filter(|&x| x != self.sc.root_scope_id()) {
             let mut y: Vec<SymbolId> = self.sc.iter_bindings_in(x).collect();
             y.sort();
@@ -3323,6 +3348,13 @@ impl<'a> Comp<'a, '_> {
             Expression::Identifier(i) => {
                 if i.name == "undefined" {
                     return Ok(self.imm(d, INDEF));
+                }
+                // `NaN` et `Infinity` ne se réécrivent pas : sans déclaration ni `with`, ce sont des constantes.
+                if (i.name == "NaN" || i.name == "Infinity") && self.avec.is_empty() && !self.externes.contains_key(i.name.as_str()) && i.reference_id.get().is_some_and(|r| self.sc.get_reference(r).symbol_id().is_none()) {
+                    let k = self.constante(Constante::Reel(if i.name == "NaN" { f64::NAN } else { f64::INFINITY }.to_bits()));
+                    let r = dest!();
+                    self.emet32(Op::Const, r, k);
+                    return Ok(r);
                 }
                 if i.name == "arguments" {
                     if i.reference_id.get().is_none_or(|r| self.sc.get_reference(r).symbol_id().is_none()) {

@@ -213,6 +213,11 @@ pub fn intl(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     m.evaluer(concat!("(function(N,O,CLE,G){", include_str!("intl.js"), "\n})"))
 }
 
+/// `ShadowRealm` : de même.
+pub fn isole_js(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    m.evaluer(concat!("(function(N){'use strict';", include_str!("isole.js"), "\n})"))
+}
+
 /// Données d'une langue, décompressées à la demande.
 pub fn intl_tard(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let v = a(m, b, n, 0);

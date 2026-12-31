@@ -188,5 +188,5 @@ pub fn decoder(b: &[u8], m: &mut dyn Globales, decalage: u32) -> Option<Programm
         }
         fonctions.push(Fonction { ins, consts, caches, registres: rp as u16, params: (rp >> 16) as u16, longueur: lo as u16, drapeaux, nom: nom_f, source: (s0 + decalage, s1 + decalage) });
     }
-    Some(Programme { fonctions, noms, non_geres: vec![] })
+    Some(Programme { fonctions, noms, non_geres: vec![], declare: vec![] })
 }

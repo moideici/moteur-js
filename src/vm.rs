@@ -10,6 +10,7 @@ use crate::tas::*;
 use rustc_hash::FxHashMap;
 
 mod rapide;
+pub(crate) mod royaume;
 mod terminaux;
 
 pub type Res = Result<V, ()>;
@@ -125,12 +126,14 @@ pub mod rac {
     pub const INSTANCE_ORDINAIRE: usize = 152;
     /// `%AsyncGeneratorPrototype%`
     pub const P_AGEN: usize = 153;
+    /// Symboles bien connus que pose `base.js`, communs aux royaumes.
+    pub const CONNUS: usize = 157;
     /// `JSON.parse` avec fonction de révision.
     pub const REVIVRE: usize = 154;
     /// `%Promise%`, et `then` pour les promesses d'une autre classe.
     pub const F_PROMESSE: usize = 155;
     pub const PUIS_ESPECE: usize = 156;
-    pub const N: usize = 157;
+    pub const N: usize = 158;
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +193,10 @@ pub struct Vm {
     pub cadres: Vec<Cadre>,
     essais: Vec<Essai>,
     pub rac: Vec<V>,
+    /// Tables des racines des autres royaumes (voir `royaume`) ; celle du courant est vide.
+    royaumes: Vec<Vec<V>>,
+    pub(crate) courant: u32,
+    pub(crate) multi: bool,
     pub noms: Vec<String>,
     index: FxHashMap<String, u32>,
     /// Rangs des variables globales non configurables (`var` et fonctions d'un script).
@@ -314,6 +321,18 @@ impl Globales for Vm {
             }
             self.rac[rac::GLOB] = n;
         }
+        for r in 0..self.royaumes.len() {
+            let Some(&g) = self.royaumes[r].first() else { continue };
+            let cap = self.t.l(g, 1);
+            if i >= cap {
+                let n = self.t.vals((i + 1).max(cap * 2), TROU);
+                for j in 0..cap as usize {
+                    let v = self.t.l(g, 2 + j);
+                    self.t.ev(n, 2 + j, v);
+                }
+                self.royaumes[r][rac::GLOB] = n;
+            }
+        }
         i
     }
 }
@@ -323,7 +342,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), globales_fixes: Default::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, terminaux: false, fils: None, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], royaumes: vec![], courant: 0, multi: false, noms: vec![], index: FxHashMap::default(), globales_fixes: Default::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, terminaux: false, fils: None, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -363,7 +382,13 @@ impl Vm {
     }
     pub fn new() -> Vm {
         let mut m = Vm::nue();
-        m.rac[rac::GLOB] = m.t.vals(256, TROU);
+        m.intrinseques();
+        m
+    }
+    /// Objets de base du royaume courant. Ce que les royaumes partagent n'est créé qu'une fois.
+    fn intrinseques(&mut self) {
+        let m = self;
+        m.rac[rac::GLOB] = m.t.vals((m.noms.len() as u32).max(256), TROU);
         for (i, s) in [(rac::A_LENGTH, "length"), (rac::A_PROTOTYPE, "prototype"), (rac::A_CONSTRUCTOR, "constructor"), (rac::A_NAME, "name"), (rac::A_MESSAGE, "message"), (rac::T_VIDE, ""), (rac::T_VRAI, "true"), (rac::T_FAUX, "false"), (rac::T_NUL, "null"), (rac::A_TOSTRING, "toString"), (rac::A_VALUE, "value"), (rac::A_DONE, "done"), (rac::A_NEXT, "next"), (rac::A_RETURN, "return"), (rac::A_VALUEOF, "valueOf"), (rac::A_THEN, "then"), (rac::A_STACK, "stack"), (rac::A_GET, "get"), (rac::A_SET, "set"), (rac::A_CALLER, "caller"), (rac::A_ARGUMENTS, "arguments")] {
             m.rac[i] = m.nom(s);
         }
@@ -400,7 +425,9 @@ impl Vm {
         for f in [rac::F_GENFN, rac::F_ASFN, rac::F_AGFN] {
             m.rac[f] = m.rac[rac::F_FON];
         }
-        m.rac[rac::SYMS] = m.t.vals(64, TROU);
+        if m.rac[rac::SYMS] == 0 {
+            m.rac[rac::SYMS] = m.t.vals(64, TROU);
+        }
         let g = m.objet();
         let h = m.t.l(g, 0);
         m.t.e(g, 0, h | GLOBAL);
@@ -409,32 +436,35 @@ impl Vm {
         let f = m.forme_racine(po, 2);
         let f = m.transition(f, m.rac[rac::A_VALUE], 0);
         m.rac[rac::F_ITERRES] = m.transition(f, m.rac[rac::A_DONE], 0);
-        m.rac[rac::TACHES] = m.tableau(0);
-        m.rac[rac::REJETS] = m.tableau(0);
-        m.rac[rac::SENT] = m.objet();
-        natif::installer(&mut m);
-        m
+        if m.rac[rac::TACHES] == 0 {
+            m.rac[rac::TACHES] = m.tableau(0);
+            m.rac[rac::REJETS] = m.tableau(0);
+            m.rac[rac::SENT] = m.objet();
+        }
+        natif::installer(m);
     }
     /// Objet `$262`, que la suite de conformité attend de son hôte.
     pub fn global_test262(&mut self) {
-        let _ = self.executer("var $262 = { global: globalThis, gc() {}, evalScript: (0, eval), agent: {} };");
+        // Depuis `createRealm`, un script tourne déjà : le texte s'évalue alors sur sa pile.
+        let jouer = |m: &mut Vm, s: &str| if m.cadres.is_empty() { m.executer(s).is_ok() } else { m.evaluer(s).is_ok() };
+        jouer(self, "var $262 = { global: globalThis, gc() {}, evalScript: (0, eval), agent: {} };");
         // Les agents : `receiveBroadcast` reçoit un tampon vide, que le natif branche sur le bloc diffusé.
-        let noms = ["agentDemarrer", "agentDiffuser", "agentRecevoir", "agentRapporter", "agentRapport", "agentDormir", "agentMaintenant"];
+        let noms = ["agentDemarrer", "agentDiffuser", "agentRecevoir", "agentRapporter", "agentRapport", "agentDormir", "agentMaintenant", "royaume"];
         let l = self.tableau(noms.len() as u32);
         for x in noms {
             let f = self.fonction_native(natif::numero(x));
             self.pousser(l, f);
         }
-        let installer = "(function (N) { const [start, broadcast, recevoir, report, getReport, sleep, monotonicNow] = N; const Tampon = SharedArrayBuffer;
+        let installer = "(function (N) { const [start, broadcast, recevoir, report, getReport, sleep, monotonicNow, createRealm] = N; $262.createRealm = createRealm; const Tampon = SharedArrayBuffer;
             Object.assign($262.agent, { start, broadcast, report, getReport, sleep, monotonicNow, leaving() {},
               receiveBroadcast(f) { const sab = new Tampon(0); if (recevoir(sab)) f(sab); } });
               class AbstractModuleSource { constructor() { throw new TypeError('AbstractModuleSource cannot be constructed'); } }
               Object.defineProperty(AbstractModuleSource.prototype, Symbol.toStringTag, { configurable: true,
                 get: Object.getOwnPropertyDescriptor({ get [Symbol.toStringTag]() { return undefined; } }, Symbol.toStringTag).get });
               $262.AbstractModuleSource = AbstractModuleSource; })";
-        if self.executer("var $agents;").is_ok() {
+        if jouer(self, "var $agents;") {
             self.global("$agents", l);
-            let _ = self.executer(&format!("{installer}($agents); delete globalThis.$agents;"));
+            jouer(self, &format!("{installer}($agents); delete globalThis.$agents;"));
             self.global("$agents", TROU);
         }
         let f = self.fonction_native(natif::numero("tamponDetacher"));
@@ -472,7 +502,7 @@ impl Vm {
         }
         let mut formes: Vec<(V, u32, R)> = if tout || self.t.majeur_utile() { vec![] } else { self.racines.iter().map(|(k, &f)| (k.0, k.1, f)).collect() };
         self.racines.clear();
-        let Vm { t, pile, cadres, essais, rac, .. } = self;
+        let Vm { t, pile, cadres, essais, rac, royaumes, .. } = self;
         let haut = cadres.last().map_or(0, |c| c.haut) as usize;
         // SAFETY : pile initialisée à zéro, `haut` en deçà de sa taille.
         let p = unsafe { std::slice::from_raw_parts_mut(*pile, haut) };
@@ -487,6 +517,7 @@ impl Vm {
             }
             essais.iter_mut().for_each(|e| f(&mut e.ctx));
             rac.iter_mut().for_each(&mut *f);
+            royaumes.iter_mut().flatten().for_each(&mut *f);
             for x in &mut formes {
                 f(&mut x.0);
                 f(&mut x.2);
@@ -781,6 +812,14 @@ impl Vm {
     pub fn definir(&mut self, o: R, cle: R, v: V, dr: u32) {
         if self.t.l(o, 0) & GLOBAL != 0 && dr & ACCES == 0 && self.t.sorte(cle) != k::SYM && self.case(self.t.l(o, 1), cle).is_none() {
             let n = self.rust(cle);
+            if self.multi {
+                // La variable est celle du royaume dont `o` est l'objet global.
+                let (avant, r) = (self.courant, self.royaume_global(o));
+                self.vers_royaume(r);
+                self.global(&n, v);
+                self.vers_royaume(avant);
+                return;
+            }
             return self.global(&n, v);
         }
         self.sur_objet(o, cle, v, dr)
@@ -958,10 +997,10 @@ impl Vm {
         if self.t.l(o, 0) & GLOBAL != 0 && self.t.sorte(cle) != k::SYM {
             let n = self.rust(cle);
             if let Some(&i) = self.index.get(&n) {
-                if self.globales_fixes.contains(&i) && self.t.l(self.rac[rac::GLOB], 2 + i as usize) != TROU {
+                if self.globales_fixes.contains(&i) && self.t.l(self.glob_de(o), 2 + i as usize) != TROU {
                     return false;
                 }
-                self.t.e(self.rac[rac::GLOB], 2 + i as usize, TROU);
+                self.t.e(self.glob_de(o), 2 + i as usize, TROU);
             }
         }
         if self.t.sorte(o) == k::TAB && self.t.l(o, 0) & ARGS != 0 && (cle == self.rac[rac::A_LENGTH] || cle == self.rac[rac::S_ITER]) {
@@ -1364,7 +1403,7 @@ impl Vm {
         } else if h & GLOBAL != 0 && self.t.sorte(cle) != k::SYM {
             let n = self.rust(cle);
             if let Some(&i) = self.index.get(&n) {
-                let v = self.t.l(self.rac[rac::GLOB], 2 + i as usize);
+                let v = self.t.l(self.glob_de(x), 2 + i as usize);
                 if v != TROU {
                     return Some(Trouve::Valeur(v));
                 }
@@ -1487,7 +1526,11 @@ impl Vm {
             return Err(self.erreur("RangeError: Maximum call stack size exceeded"));
         }
         self.t.limite = u32::MAX;
+        let royaume = self.courant;
         let r = self.boucle_(bas, n, nt);
+        if self.multi {
+            self.vers_royaume(royaume);
+        }
         if r.is_err() {
             self.cadres.truncate(fond);
             self.essais.truncate(ne);
@@ -1609,6 +1652,14 @@ impl Vm {
             return p;
         }
         let dr = val_ent(self.t.l(self.t.l(f, 3), 5)) as u32;
+        // Il est fait d'objets du royaume de la fonction, quel que soit celui qui le demande.
+        if self.multi && dr >> royaume::DECALAGE != self.courant {
+            let avant = self.courant;
+            self.vers_royaume(dr >> royaume::DECALAGE);
+            let p = self.prototype(f);
+            self.vers_royaume(avant);
+            return p;
+        }
         if dr & F_GEN != 0 {
             let fo = self.forme_racine(self.rac[if dr & F_ASYNC != 0 { rac::P_AGEN } else { rac::P_GEN }], 2);
             let p = self.objet_de(fo);
@@ -1734,7 +1785,7 @@ impl Vm {
             k::OBJ if h & GLOBAL != 0 && self.t.sorte(cle) != k::SYM => {
                 let n = self.rust(cle);
                 if let Some(&i) = self.index.get(&n) {
-                    let g = self.rac[rac::GLOB];
+                    let g = self.glob_de(o);
                     if self.t.l(g, 2 + i as usize) != TROU {
                         self.t.ev(g, 2 + i as usize, v);
                         return Ok(INDEF);
@@ -2100,7 +2151,7 @@ impl Vm {
             let nom = self.nom(&f.nom);
             let r = self.t.neuf(k::CODE, 11);
             let regs = f.registres as i32 | (f.params as i32) << 16 | (f.longueur.min(63) as i32) << 24;
-            for (j, v) in [ins, cs, ca, ent(regs), ent(f.drapeaux as i32), nom, 0, ent(4), ent(f.source.0 as i32), ent(f.source.1 as i32)].into_iter().enumerate() {
+            for (j, v) in [ins, cs, ca, ent(regs), ent((f.drapeaux | self.courant << royaume::DECALAGE) as i32), nom, 0, ent(4), ent(f.source.0 as i32), ent(f.source.1 as i32)].into_iter().enumerate() {
                 self.t.e(r, 1 + j, v);
             }
             codes[i] = r;
@@ -2150,10 +2201,33 @@ impl Vm {
         self.evaluer_dans(src, ceci, Default::default(), 0)
     }
     /// Comme `evaluer_avec`, sous le contexte `ctx` où vivent les variables que nomme `e`.
-    pub(crate) fn evaluer_dans(&mut self, src: &str, ceci: V, e: compile::Evalue, ctx: V) -> Res {
+    pub(crate) fn compiler(&mut self, src: &str) -> Res {
+        self.compiler_eval(src, &Default::default())
+    }
+    fn compiler_eval(&mut self, src: &str, e: &compile::Evalue) -> Res {
         let d = self.placer(src);
-        let p = compile::compiler_pour(src, self, d, Some(&e)).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
-        let f = self.installer(&p);
+        let p = compile::compiler_pour(src, self, d, Some(e)).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
+        self.verifier_declarations(&p.declare)?;
+        Ok(self.installer(&p))
+    }
+    /// `CanDeclareGlobalFunction` et `CanDeclareGlobalVar` : avant que l'eval ne déclare quoi que ce soit.
+    fn verifier_declarations(&mut self, noms: &[(String, bool)]) -> Result<(), ()> {
+        let g = self.rac[rac::GLOBJ];
+        for (nom, fonction) in noms {
+            let cle = self.nom(nom);
+            let ferme = self.t.l(g, 0) & INEXT != 0;
+            let refus = match self.case(self.t.l(g, 1), cle) {
+                Some(c) => *fonction && c & FIXE != 0 && c & (LECTURE | CACHEE | ACCES) != 0,
+                None => ferme && !self.index.get(nom).is_some_and(|&i| self.t.l(self.rac[rac::GLOB], 2 + i as usize) != TROU),
+            };
+            if refus {
+                return Err(self.erreur(&format!("TypeError: Cannot declare global {nom}")));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn evaluer_dans(&mut self, src: &str, ceci: V, e: compile::Evalue, ctx: V) -> Res {
+        let f = self.compiler_eval(src, &e)?;
         self.t.ev(f, 4, ctx);
         if let Some(c) = self.cadres.last().filter(|_| e.contexte.fonction) {
             // `super` et `new.target` sont ceux de l'appelant.
@@ -2343,8 +2417,15 @@ impl Vm {
             } else if nt == f {
                 self.instance(f, code)
             } else {
-                let p = self.lire(nt, self.rac[rac::A_PROTOTYPE])?;
-                let p = if self.t.est_objet(p) { p } else { self.rac[rac::P_OBJ] };
+                let mut p = self.lire(nt, self.rac[rac::A_PROTOTYPE])?;
+                if !self.t.est_objet(p) {
+                    // `GetPrototypeFromConstructor` : le prototype de base du royaume de `new.target`.
+                    p = self.rac[rac::P_OBJ];
+                    if self.multi {
+                        let r = self.royaume_de(nt);
+                        p = self.pendant(p, r).unwrap_or(p);
+                    }
+                }
                 let n = if self.t.est(nt, k::FON) && !est_ent(self.t.l(nt, 3)) { val_ent(self.t.l(self.t.l(nt, 3), 8)) as u32 } else { 4 };
                 let f = self.forme_racine(p, n);
                 self.objet_de(f)
@@ -2354,6 +2435,10 @@ impl Vm {
             let c = self.t.l(f, 5);
             self.pw(base, c);
         } else if dr & F_CLASSE != 0 {
+            // L'erreur est celle du royaume de la classe.
+            if self.multi {
+                self.vers_royaume(dr >> royaume::DECALAGE);
+            }
             let s = self.rust(self.t.l(code, 6));
             return Err(self.erreur(&format!("TypeError: Class constructor {s} cannot be invoked without 'new'")));
         } else if matches!(self.pl(base), INDEF | NUL) {
@@ -2405,7 +2490,7 @@ impl Vm {
         let p = self.t.l(f, 6);
         if fo == 0 || p == 0 || self.t.l(fo, 1) != p {
             let p = self.prototype(f);
-            let p = if self.t.est_objet(p) { p } else { self.rac[rac::P_OBJ] };
+            let p = if self.t.est_objet(p) { p } else { self.racines_de(val_ent(self.t.l(code, 5)) as u32 >> royaume::DECALAGE)[rac::P_OBJ] };
             fo = self.forme_racine(p, val_ent(self.t.l(code, 8)) as u32);
             self.t.ev(code, 7, fo);
         }
@@ -2414,6 +2499,17 @@ impl Vm {
     /// Fonctions natives : résultat immédiat, ou cadre d'itération pour celles qui rappellent du JavaScript.
     #[inline(never)]
     fn natif(&mut self, bas: u32, argc: u32, dst: u16, id: u32, nt: V) -> Result<Option<V>, ()> {
+        if self.multi {
+            // Une fonction native travaille dans le royaume où elle a été créée.
+            let (avant, r) = (self.courant, self.royaume_de(self.pl(bas)));
+            self.vers_royaume(r);
+            let x = self.natif_(bas, argc, dst, id, nt);
+            self.vers_royaume(avant);
+            return x;
+        }
+        self.natif_(bas, argc, dst, id, nt)
+    }
+    fn natif_(&mut self, bas: u32, argc: u32, dst: u16, id: u32, nt: V) -> Result<Option<V>, ()> {
         if id >= HOTES {
             let h = self.hote.clone().unwrap();
             return h.appel(self, id - HOTES, bas + 1, argc).map(Some);
@@ -2441,6 +2537,12 @@ impl Vm {
                     let p = self.lire(nt, self.rac[rac::A_PROTOTYPE])?;
                     if self.t.est_objet(p) {
                         self.changer_proto(v, p);
+                    } else if self.multi {
+                        let (r, defaut) = (self.royaume_de(nt), self.proto_de(v));
+                        let p = self.pendant_proto(defaut, r);
+                        if p != defaut {
+                            self.changer_proto(v, p);
+                        }
                     }
                     self.pw(bas, x);
                     natif::remplir_collection(self, bas + 1, v, x, ensemble)?;
@@ -2452,6 +2554,12 @@ impl Vm {
                     let p = self.lire(nt, self.rac[rac::A_PROTOTYPE])?;
                     if self.t.est_objet(p) {
                         self.changer_proto(v, p);
+                    } else if self.multi {
+                        let (r, defaut) = (self.royaume_de(nt), self.proto_de(v));
+                        let p = self.pendant_proto(defaut, r);
+                        if p != defaut {
+                            self.changer_proto(v, p);
+                        }
                     }
                 }
                 Ok(Some(v))
@@ -2764,6 +2872,10 @@ impl Vm {
         let mut debut: *const u64;
         macro_rules! charger {
             () => {{
+                if self.multi {
+                    let code = self.cadres.last().unwrap().code;
+                    self.vers_royaume(val_ent(self.t.l(code, 5)) as u32 >> royaume::DECALAGE);
+                }
                 let c = self.cadres.last().unwrap();
                 // SAFETY : cadre JavaScript ; ses références viennent d'être mises à jour.
                 unsafe {
@@ -2936,8 +3048,9 @@ impl Vm {
                 }};
             }
             // Les instructions courantes d'abord ; celle qui rend la main se joue ci-dessous, en entier.
+            // Le chemin rapide enchaîne les appels sans changer de royaume : il s'efface s'il y en a plusieurs.
             #[cfg(not(feature = "compter"))]
-            {
+            if !self.multi {
                 let suite = rapide::lancer(self, pc, r, ca, ctx, fond);
                 if suite == rapide::LEVE {
                     leve!();
@@ -3888,7 +4001,8 @@ impl Vm {
                         ou!(objets::iterer(self, o))
                     } else {
                         let x = ou!(self.appeler(f, o, &[]));
-                        (x, ou!(self.lire(x, self.rac[rac::A_NEXT])))
+                        let n = ou!(self.lire(x, self.rac[rac::A_NEXT]));
+                        (x, if est_ent(n) { INDEF } else { n })
                     };
                     s!(a + 2, bool_v(matches!(f, INDEF | NUL)));
                     s!(a, x);

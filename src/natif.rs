@@ -1210,7 +1210,7 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "iterateur", ob::iterateur), n(IN, "suivant", ob::suivant), n(IN, "ceci", ob::ceci), n(IN, "faible", ob::faible), n(IN, "faibleLire", ob::faible_lire),
     n(IN, "faibleMettre", ob::faible_mettre), n(IN, "promesse", pr::p_neuve), n(IN, "resoudre", pr::p_resoudre), n(IN, "rejeter", pr::p_rejeter),
     n(IN, "de", pr::p_de), n(IN, "sym", ob::sym), n(IN, "date", da::champ), n(IN, "dateMettre", da::mettre), n(IN, "dateTexte", da::texte), n(IN, "revoquer", ob::revoquer),
-    n(IN, "racine", ob::racine), n(IN, "octets", ob::octets), n(IN, "estPromesse", pr::p_est), n(IN, "iterable", ob::iter_js), n(IN, "coller", ob::coller),
+    n(IN, "racine", ob::racine), n(IN, "connu", connu), n(IN, "partage", partage), n(IN, "royaume", royaume), n(IN, "pendant", pendant), n(IN, "octets", ob::octets), n(IN, "estPromesse", pr::p_est), n(IN, "iterable", ob::iter_js), n(IN, "coller", ob::coller),
     n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher),
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
@@ -1220,7 +1220,7 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "agentRapport", ag::rapport), n(IN, "agentDormir", ag::dormir), n(IN, "agentMaintenant", ag::maintenant),
     n(IN, "pile", pile),
     // Temporal.
-    n(IN, "intl", crate::temporal::intl), n(IN, "intlTard", crate::temporal::intl_tard), n(IN, "intlFus", crate::temporal::intl_fus), n(IN, "intlIci", crate::temporal::intl_ici), n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
+    n(IN, "intl", crate::temporal::intl), n(IN, "isoleJs", crate::temporal::isole_js), n(IN, "isole", crate::vm::royaume::isole), n(IN, "isoleCompiler", crate::vm::royaume::compiler), n(IN, "intlTard", crate::temporal::intl_tard), n(IN, "intlFus", crate::temporal::intl_fus), n(IN, "intlIci", crate::temporal::intl_ici), n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
     // Modules.
     n(IN, "modImporter", md::importer), n(IN, "modCompiler", md::compiler), n(IN, "modCase", md::case), n(IN, "modCellule", md::cellule), n(IN, "modLiens", md::liens),
     n(IN, "modLire", md::lire), n(IN, "modEcrire", md::ecrire), n(IN, "modPuis", md::puis), n(IN, "modDisque", md::disque), n(IN, "modFichier", md::fichier),
@@ -1229,9 +1229,68 @@ fn est_constructeur(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let f = a(m, b, n, 0);
     Ok(bool_v(m.constructeur(f)))
 }
-/// Un constructeur `Array` venu d'un autre royaume (`$262.createRealm`).
-fn autre_royaume(_: &mut Vm, _: u32, _: u32, _: bool) -> Res {
-    Ok(FAUX)
+/// Le constructeur `Array` d'un autre royaume (`$262.createRealm`, `ShadowRealm`).
+fn autre_royaume(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let f = a(m, b, n, 0);
+    if !m.multi {
+        return Ok(FAUX);
+    }
+    let r = m.royaume_de(f);
+    if r == m.courant {
+        return Ok(FAUX);
+    }
+    let p = m.racines_de(r)[rac::P_TAB];
+    let c = m.rac[rac::A_CONSTRUCTOR];
+    Ok(bool_v(m.propre(p, c) == Some(f)))
+}
+/// `N.connu(i, description)` : un symbole bien connu, le même dans tous les royaumes.
+fn connu(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (i, d) = (a(m, b, n, 0), a(m, b, n, 1));
+    let i = val_ent(i) as usize;
+    if m.rac[rac::CONNUS] == 0 {
+        m.rac[rac::CONNUS] = m.t.vals(16, TROU);
+    }
+    let l = m.rac[rac::CONNUS];
+    if m.t.l(l, 2 + i) == TROU {
+        let s = symbole(m, d, false);
+        m.t.ev(l, 2 + i, s);
+    }
+    Ok(m.t.l(m.rac[rac::CONNUS], 2 + i))
+}
+/// `N.pendant(newTarget, prototype)` : le prototype correspondant dans le royaume de `newTarget`.
+fn pendant(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (nt, p) = (a(m, b, n, 0), a(m, b, n, 1));
+    if !m.multi {
+        return Ok(p);
+    }
+    let r = m.royaume_de(nt);
+    // Un constructeur : son homonyme de ce royaume.
+    if m.t.est(p, k::FON) {
+        return Ok(m.pendant_constructeur(p, r));
+    }
+    Ok(m.pendant_proto(p, r))
+}
+/// `N.partage(i, valeur)` : un objet commun à tous les royaumes, posé par le premier qui le demande.
+fn partage(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (i, v) = (val_ent(a(m, b, n, 0)) as usize, a(m, b, n, 1));
+    if m.rac[rac::CONNUS] == 0 {
+        m.rac[rac::CONNUS] = m.t.vals(16, TROU);
+    }
+    let l = m.rac[rac::CONNUS];
+    if m.t.l(l, 2 + i) == TROU {
+        m.t.ev(l, 2 + i, v);
+    }
+    Ok(m.t.l(l, 2 + i))
+}
+/// `$262.createRealm()` : le `$262` d'un royaume neuf.
+fn royaume(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    let avant = m.courant;
+    let Some(r) = m.creer_royaume() else { return Err(m.erreur("RangeError: too many realms")) };
+    m.vers_royaume(r);
+    m.global_test262();
+    let o = m.lire_global("$262");
+    m.vers_royaume(avant);
+    Ok(o)
 }
 /// `N.nommer(fonction, nom)`
 fn nommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
@@ -1329,23 +1388,28 @@ pub fn installer(m: &mut Vm) {
         m.changer_proto(f, e);
         m.global(s, f);
     }
-    for (nom, x) in [("Infinity", f64::INFINITY), ("NaN", f64::NAN)] {
-        let v = m.t.reel(x);
-        m.global(nom, v);
-    }
-    m.global("undefined", INDEF);
+    // Ni réécrites, ni retirées : des propriétés de l'objet global, et non des variables.
     let g = m.rac[rac::GLOBJ];
+    for (nom, x) in [("Infinity", f64::INFINITY), ("NaN", f64::NAN), ("undefined", f64::NAN)] {
+        let v = if nom == "undefined" { INDEF } else { m.t.reel(x) };
+        let c = m.nom(nom);
+        m.redefinir(g, c, v, CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
+    }
     m.global("globalThis", g);
     let sy = m.lire_global("Symbol");
     for (i, n) in [(rac::S_ITER, "iterator"), (rac::S_ASYNC, "asyncIterator"), (rac::S_PRIM, "toPrimitive"), (rac::S_TAG, "toStringTag"), (rac::S_INST, "hasInstance")] {
-        let d = m.nom(&format!("Symbol.{n}"));
-        let s = symbole(m, d, false);
-        m.rac[i] = s;
+        if m.rac[i] == 0 {
+            let d = m.nom(&format!("Symbol.{n}"));
+            m.rac[i] = symbole(m, d, false);
+        }
+        let s = m.rac[i];
         let n = m.nom(n);
         m.definir(sy, n, s, CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
     }
     for i in [rac::S_INTERNE, rac::S_CHAMPS, rac::S_PILE] {
-        m.rac[i] = symbole(m, INDEF, true);
+        if m.rac[i] == 0 {
+            m.rac[i] = symbole(m, INDEF, true);
+        }
     }
     // `Number.prototype` est lui-même le nombre 0 ; de même pour les booléens et les textes.
     for (p, v) in [(rac::P_NUM, ent(0)), (rac::P_BOOL, FAUX), (rac::P_TXT, vide)] {
@@ -1364,7 +1428,7 @@ pub fn installer(m: &mut Vm) {
     m.rac[rac::REPRISE] = m.fonction_native(numero("\0reprise"));
     let src = include_str!("base.js");
     let p = crate::compile::compiler(src, m, 0).unwrap_or_else(|e| panic!("base.js : {e}"));
-    m.sources = src.len() as u32;
+    m.sources = m.sources.max(src.len() as u32);
     let f = m.installer(&p);
     if m.appeler(f, INDEF, &[]).is_err() {
         let e = m.rac[rac::LEVE];

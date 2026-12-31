@@ -3,16 +3,115 @@ const TETE = JSON.parse(N.tard('intl/')), LOC = TETE.locales.split(' '), DONNEES
 const donnees = l => { let d = DONNEES.get(l); if (!d) { d = JSON.parse(N.tard('intl/' + l)); if (d.b) d = { ...Object.fromEntries(Object.entries(donnees(d.b)).filter(([k]) => k[0] !== '_')), ...d }; DONNEES.set(l, d); } return d; };
 const lignes = (d, k) => { const c = '_' + k; return d[c] || (d[c] = d[k].split('\n')); };
 const erreur = (T, m) => { throw new T(m); };
+// `new.target.prototype` n'est pas un objet : le repli est celui du constructeur, dans le royaume de `new.target`.
+const repli = (o, C, nt) => { if (nt !== C && Object.getPrototypeOf(o) === N.pendant(nt, Object.prototype)) Object.setPrototypeOf(o, N.pendant(nt, C.prototype)); };
 const VOISINES = { 'zh-HK': 'zh-TW', 'zh-MO': 'zh-TW', 'zh-Hant': 'zh-TW', 'en-IE': 'en-GB', 'en-NZ': 'en-AU', 'en-ZA': 'en-GB', 'en-IN': 'en-GB', 'en-001': 'en-GB', 'es-419': 'es-MX', 'es-US': 'es-MX', 'pt-AO': 'pt-PT', 'pt-MZ': 'pt-PT', 'pt-CH': 'pt-PT', 'nb-NO': 'nb', 'fr-LU': 'fr', 'de-LI': 'de-CH' };
 const ANCIENS = { no: 'nb', iw: 'he', in: 'id', ji: 'yi', tl: 'fil', mo: 'ro' };
-// Étiquettes de langue.
-const etiquette = s => {
-  const m = /^([a-z]{2,3}|[a-z]{5,8})(?:-([a-z]{4}))?(?:-([a-z]{2}|\d{3}))?((?:-(?:[a-z\d]{5,8}|\d[a-z\d]{3}))*)((?:-[a-wy-z\d](?:-[a-z\d]{2,8})+)*)(-x(?:-[a-z\d]{1,8})+)?$/i.exec(s); if (!m) erreur(RangeError, 'Incorrect locale information provided');
-  const u = {}; let cle = '', ext = []; for (const e of m[5].toLowerCase().split(/-(?=[a-z\d]-)/).filter(Boolean)) { const x = e.replace(/^-/, ''); if (x[0] !== 'u') { ext.push(x); continue; } for (const p of x.split('-').slice(1)) if (p.length === 2) { cle = p; u[p] = ''; } else if (cle) u[cle] += (u[cle] ? '-' : '') + p; }
-  const l = m[1].toLowerCase(); return { l: ANCIENS[l] && l !== 'no' ? ANCIENS[l] : l, s: m[2] && m[2][0].toUpperCase() + m[2].slice(1).toLowerCase(), r: m[3] && m[3].toUpperCase(), v: m[4].toLowerCase(), u, e: ext, x: (m[6] || '').toLowerCase() };
+// Alias de CLDR (UTS 35), relevés sur ICU.
+const paires = (s) => new Map(s.split(' ').map((x) => x.split(':')));
+const AL_LANGUE = paires('aam:aas aar:aa abk:ab adp:dz afr:af agp:apf ais:ami ajp:apc ajt:aeb aju:jrb aka:ak alb:sq als:sq amh:am ara:ar arb:ar arg:an arm:hy asd:snz asm:as aue:ktz ava:av ave:ae aym:ay ayr:ay ayx:nun aze:az azj:az bak:ba bam:bm baq:eu baz:nvo bcc:bal bcl:bik bel:be ben:bn bgm:bcg bhk:fbl bic:bir bih:bho bis:bi bjd:drl bjq:bzc bkb:ebk blg:iba bod:bo bos:bs bre:br btb:beb bul:bg bur:my bxk:luy bxr:bua cat:ca ccq:rki ces:cs cha:ch che:ce chi:zh chu:cu chv:cv cjr:mom cka:cmr cld:syr cls:sa cmk:xch cmn:zh cnr:sr-ME cor:kw cos:co coy:pij cqu:quh cre:cr cwd:cr cym:cy cze:cs daf:dnj dan:da dap:njz dek:sqm deu:de dgo:doi dhd:mwr dik:din diq:zza dit:dif div:dv djl:dze dkl:aqd drh:mn drr:kzk drw:fa-AF dud:uth duj:dwu dut:nl dwl:dbt dzo:dz ekk:et ell:el elp:amq emk:man eng:en epo:eo esk:ik est:et eus:eu ewe:ee fao:fo fas:fa fat:ak fij:fj fin:fi fra:fr fre:fr fry:fy fuc:ff ful:ff gav:dev gaz:om gbc:wny gbo:grb geo:ka ger:de gfx:vaj ggn:gvr ggo:esg ggr:gtu gio:aou gla:gd gle:ga glg:gl gli:kzk glv:gv gno:gon gom:kok gre:el grn:gn gti:nyc gug:gn guj:gu guv:duz gya:gba hat:ht hau:ha hbs:sr-Latn hdn:hai hea:hmn heb:he her:hz him:srx hin:hi hmo:ho hrr:jal hrv:hr hun:hu hye:hy ibi:opa ibo:ig ice:is ido:io iii:ii ike:iu iku:iu ile:ie ill:ilm ilw:gal in:id ina:ia ind:id ipk:ik isl:is ita:it iw:he izi:eza jar:jgk jav:jv jaw:jv jeg:oyb ji:yi jpn:ja jw:jv kal:kl kan:kn kas:ks kat:ka kau:kr kaz:kk kdv:zkd kgc:tdf kgd:ncq kgh:kml kgm:plu khk:mn khm:km kik:ki kin:rw kir:ky kmr:ku knc:kr kng:kg koj:kwv kom:kv kon:kg kor:ko kpp:jkm kpv:kv krm:bmf ktr:dtp kua:kj kur:ku kvs:gdj kwq:yam kxe:tvd kxl:kru kzh:dgl kzj:dtp kzt:dtp lak:ksp lao:lo lat:la lav:lv lbk:bnc leg:enl lii:raq lim:li lin:ln lit:lt llo:ngt lmm:rmx ltz:lb lub:lu lug:lg lvs:lv mac:mk mah:mh mal:ml mao:mi mar:mr may:ms meg:cir mgx:jbk mhr:chm mkd:mk mlg:mg mlt:mt mnt:wnn mo:ro mof:xnt mol:ro mon:mn mri:mi msa:ms mst:mry mup:raj mwd:dmw mwj:vaj mya:my myd:aog myt:mry nad:xny nau:na nav:nv nbf:nru nbl:nr nbx:gll ncp:kdz nde:nd ndo:ng nep:ne nld:nl nln:azd nlr:nrk nno:nn nns:nbr nnx:ngv nob:nb nom:cbr noo:dtd nor:no npi:ne nte:eko nts:pij nxu:bpp nya:ny oci:oc ojg:oj oji:oj ori:or orm:om ory:or oss:os oun:vaj pan:pa pat:kxr pbu:ps pcr:adx per:fa pes:fa pli:pi plt:mg pmc:huw pmk:crr pmu:phr pnb:lah pol:pl por:pt ppa:bfy ppr:lcq prp:gu prs:fa-AF pry:prt pus:ps puz:pub que:qu quz:qu rmr:emx rmy:rom roh:rm ron:ro rum:ro run:rn rus:ru sag:sg san:sa sap:aqt sca:hle scc:sr scr:hr sgl:isk sh:sr-Latn sin:si skk:oyb slk:sk slo:sk slv:sl smd:kmb sme:se smo:sm sna:sn snb:iba snd:sd som:so sot:st spa:es spy:kln sqi:sq src:sc srd:sc srp:sr ssw:ss sul:sgd sum:ulw sun:su swa:sw swc:sw-CD swe:sv swh:sw szd:umi tah:ty tam:ta tat:tt tdu:dtp tel:te tgg:bjp tgk:tg tgl:fil tha:th thc:tpo thw:ola thx:oyb tib:bo tid:itd tie:ras tir:ti tkk:twm tl:fil tlw:weo tmk:tdg tmp:tyj tne:kak tnf:fa-AF ton:to tpw:tpn tsf:taj tsn:tn tso:ts ttq:tmh tuk:tk tur:tr twi:ak uig:ug ukr:uk umu:del unp:wro uok:ema urd:ur uzb:uz uzn:uz ven:ve vie:vi vol:vo wel:cy wgw:wgb wit:nol wiw:nwo wln:wa wol:wo xba:cax xho:xh xia:acn xkh:waw xpe:kpe xrq:dmw xsj:suj xsl:den xss:zko ybd:rki ydd:yi yen:ynq yid:yi yiy:yrm yma:lrr ymt:mtm yor:yo yos:zom yuu:yug zai:zap zha:za zho:zh zir:scv zkb:kjh zsm:ms zul:zu zyb:za');
+const AL_REGION = paires('AN:CW BU:MM CS:RS CT:KI DD:DE DY:BJ FQ:AQ FX:FR HV:BF JT:UM MI:UM NH:VU NQ:AQ NT:SA PC:FM PU:UM PZ:PA QU:EU RH:ZW SU:RU TP:TL UK:GB VD:VN WK:UM YD:YE YU:RS ZR:CD 004:AF 008:AL 010:AQ 012:DZ 016:AS 020:AD 024:AO 028:AG 031:AZ 032:AR 036:AU 040:AT 044:BS 048:BH 050:BD 051:AM 052:BB 056:BE 060:BM 062:034 064:BT 068:BO 070:BA 072:BW 074:BV 076:BR 084:BZ 086:IO 090:SB 092:VG 096:BN 100:BG 104:MM 108:BI 112:BY 116:KH 120:CM 124:CA 132:CV 136:KY 140:CF 144:LK 148:TD 152:CL 156:CN 158:TW 162:CX 166:CC 170:CO 172:RU 174:KM 175:YT 178:CG 180:CD 184:CK 188:CR 191:HR 192:CU 196:CY 200:CZ 203:CZ 204:BJ 208:DK 212:DM 214:DO 218:EC 222:SV 226:GQ 230:ET 231:ET 232:ER 233:EE 234:FO 238:FK 239:GS 242:FJ 246:FI 248:AX 249:FR 250:FR 254:GF 258:PF 260:TF 262:DJ 266:GA 268:GE 270:GM 275:PS 276:DE 278:DE 280:DE 288:GH 292:GI 296:KI 300:GR 304:GL 308:GD 312:GP 316:GU 320:GT 324:GN 328:GY 332:HT 334:HM 336:VA 340:HN 344:HK 348:HU 352:IS 356:IN 360:ID 364:IR 368:IQ 372:IE 376:IL 380:IT 384:CI 388:JM 392:JP 398:KZ 400:JO 404:KE 408:KP 410:KR 414:KW 417:KG 418:LA 422:LB 426:LS 428:LV 430:LR 434:LY 438:LI 440:LT 442:LU 446:MO 450:MG 454:MW 458:MY 462:MV 466:ML 470:MT 474:MQ 478:MR 480:MU 484:MX 492:MC 496:MN 498:MD 499:ME 500:MS 504:MA 508:MZ 512:OM 516:NA 520:NR 524:NP 528:NL 530:CW 531:CW 532:CW 533:AW 534:SX 535:BQ 536:SA 540:NC 548:VU 554:NZ 558:NI 562:NE 566:NG 570:NU 574:NF 578:NO 580:MP 581:UM 582:FM 583:FM 584:MH 585:PW 586:PK 591:PA 598:PG 600:PY 604:PE 608:PH 612:PN 616:PL 620:PT 624:GW 626:TL 630:PR 634:QA 638:RE 642:RO 643:RU 646:RW 652:BL 654:SH 659:KN 660:AI 662:LC 663:MF 666:PM 670:VC 674:SM 678:ST 682:SA 686:SN 688:RS 690:SC 694:SL 702:SG 703:SK 704:VN 705:SI 706:SO 710:ZA 716:ZW 720:YE 724:ES 728:SS 729:SD 732:EH 736:SD 740:SR 744:SJ 748:SZ 752:SE 756:CH 760:SY 762:TJ 764:TH 768:TG 772:TK 776:TO 780:TT 784:AE 788:TN 792:TR 795:TM 796:TC 798:TV 800:UG 804:UA 807:MK 810:RU 818:EG 826:GB 830:JE 831:GG 832:JE 833:IM 834:TZ 840:US 850:VI 854:BF 858:UY 860:UZ 862:VE 876:WF 882:WS 886:YE 887:YE 890:RS 891:RS 894:ZM 958:AA 959:QM 960:QN 962:QP 963:QQ 964:QR 965:QS 966:QT 967:EU 968:QV 969:QW 970:QX 971:QY 972:QZ 973:XA 974:XB 975:XC 976:XD 977:XE 978:XF 979:XG 980:XH 981:XI 982:XJ 983:XK 984:XL 985:XM 986:XN 987:XO 988:XP 989:XQ 990:XR 991:XS 992:XT 993:XU 994:XV 995:XW 996:XX 997:XY 998:XZ 999:ZZ');
+const AL_SIGNES = paires('BR:bzs CO:csn DD:gsg DE:gsg DK:dsl ES:ssp FR:fsl FX:fsl GB:bfi GR:gss IE:isg IT:ise JP:jsl MX:mfs NI:ncs NL:dse NO:nsl PT:psr SE:swl UK:bfi US:ase ZA:sfs');
+const AL_VALEUR = { ca: paires('islamicc:islamic-civil ethiopic-amete-alem:ethioaa'), ks: paires('primary:level1 tertiary:level3'), ms: paires('imperial:uksystem'), tz: paires('aqams:aqmcm cnckg:cnsha cnhrb:cnsha cnkhg:cnurc cuba:cuhav eire:iedub egypt:egcai est:papty gmt0:gmt hongkong:hkhkg iceland:isrey iran:irthr israel:jeruslm jamaica:jmkin japan:jptyo libya:lytip mst:usphx navajo:usden poland:plwaw portugal:ptlis prc:cnsha roc:twtpe rok:krsel turkey:trist uct:utc usnavajo:usden zulu:utc nz:tz camtr:cator mxstis:mxtij'), rg: paires('no23:no50 cn11:cnbj cn12:cntj cn13:cnhe cn14:cnsx cn15:cnmn cn21:cnln cn22:cnjl cn23:cnhl cn31:cnsh cn32:cnjs cn33:cnzj cn34:cnah cn35:cnfj cn36:cnjx cn37:cnsd cn41:cnha cn42:cnhb cn43:cnhn cn44:cngd cn45:cngx cn46:cnhi cn50:cncq cn51:cnsc cn52:cngz cn53:cnyn cn54:cnxz cn61:cnsn cn62:cngs cn63:cnqh cn64:cnnx cn65:cnxj cn71:twzzzz cn91:hkzzzz cn92:mozzzz fi01:axzzzz frg:frges frf:frcvl nlaw:awzzzz nlcw:cwzzzz nlsx:sxzzzz usas:aszzzz usgu:guzzzz usmp:mpzzzz uspr:przzzz usum:umzzzz usvi:vizzzz fra:frges cz10a:cz110 lud:lucl') };
+AL_VALEUR.sd = AL_VALEUR.rg;
+const AL_ENTIERES = paires('art-lojban:jbo cel-gaulish:xtg zh-guoyu:zh zh-hakka:hak zh-xiang:hsn hy-arevela:hy hy-arevmda:hyw');
+const SOVIETIQUES = 'RU AM AZ BY EE GE KZ KG LV LT MD TJ TM UA UZ'.split(' ');
+// Étiquettes de langue : lecture stricte, puis forme canonique.
+const LANGUE = /^([a-z]{2,3}|[a-z]{5,8})$/, ECRITURE = /^[a-z]{4}$/, REGION = /^([a-z]{2}|\d{3})$/, VARIANTE = /^([a-z\d]{5,8}|\d[a-z\d]{3})$/, TYPE = /^[a-z\d]{3,8}(-[a-z\d]{3,8})*$/;
+const faux = () => erreur(RangeError, 'Incorrect locale information provided');
+// Langue, écriture, région et variantes en tête de `p` à partir de `i`.
+const identite = (p, i) => {
+  const t = { l: p[i++], s: '', r: '', v: [] };
+  if (!LANGUE.test(t.l || '')) faux();
+  if (ECRITURE.test(p[i] || '')) t.s = p[i++];
+  if (REGION.test(p[i] || '')) t.r = p[i++];
+  while (VARIANTE.test(p[i] || '')) { if (t.v.includes(p[i])) faux(); t.v.push(p[i++]); }
+  return [t, i];
 };
-const ecrire = (t, sansU) => { const u = sansU ? [] : Object.keys(t.u).sort().map(k => '-' + k + (t.u[k] && t.u[k] !== 'true' ? '-' + t.u[k] : '')); const e = [...t.e.map(x => '-' + x), ...(u.length ? ['-u' + u.join('')] : [])].sort(); return t.l + (t.s ? '-' + t.s : '') + (t.r ? '-' + t.r : '') + t.v + e.join('') + t.x; };
-const canons = l => { if (l === undefined) return []; if (l === null) erreur(TypeError, 'Cannot convert undefined or null to object'); if (typeof l === 'string' || l instanceof Locale) l = [l]; const O = Object(l), n = Math.min(Math.max(Math.trunc(+O.length) || 0, 0), Number.MAX_SAFE_INTEGER), r = []; for (let k = 0; k < n; k++) { if (!(k in O)) continue; const x = O[k]; if (typeof x !== 'string' && !(x && typeof x === 'object')) erreur(TypeError, 'Incorrect locale information provided'); const s = ecrire(etiquette(String(x))); if (!r.includes(s)) r.push(s); } return r; };
+const majuscule = (s) => s && s[0].toUpperCase() + s.slice(1);
+// Alias d'une identité : langue, région, variantes.
+const aliaser = (t) => {
+  const entier = t.v.find((v) => AL_ENTIERES.has(t.l + '-' + v));
+  if (entier) { t.l = AL_ENTIERES.get(t.l + '-' + entier); t.v = t.v.filter((v) => v !== entier); }
+  if (t.l === 'sgn' && AL_SIGNES.has(t.r.toUpperCase())) { t.l = AL_SIGNES.get(t.r.toUpperCase()); t.r = ''; }
+  const a = AL_LANGUE.get(t.l);
+  if (a) {
+    const [l, x] = a.split('-');
+    t.l = l;
+    if (x && x.length === 4) t.s = t.s || x.toLowerCase();
+    else if (x) t.r = t.r || x.toLowerCase();
+  }
+  if (t.v.includes('aaland')) { t.v = t.v.filter((v) => v !== 'aaland'); t.r = 'ax'; }
+  if (t.v.includes('heploc')) t.v = t.v.filter((v) => v !== 'heploc' && v !== 'hepburn').concat('alalc97');
+  t.v = t.v.map((v) => v === 'polytoni' ? 'polyton' : v).sort();
+  if (t.r === 'su') {
+    const m = maxi({ l: t.l, s: majuscule(t.s) || undefined, r: undefined, v: '' }).r;
+    t.r = SOVIETIQUES.includes(m) ? m.toLowerCase() : 'ru';
+  } else if (t.r && AL_REGION.has(t.r.toUpperCase())) t.r = AL_REGION.get(t.r.toUpperCase()).toLowerCase();
+  return t;
+};
+const etiquette = (s) => {
+  if (!/^[a-z\d]+(-[a-z\d]+)*$/i.test(s)) faux();
+  const p = s.toLowerCase().split('-');
+  let [t, i] = identite(p, 0);
+  aliaser(t);
+  const u = {}, attributs = [], ext = [];
+  let x = '';
+  const vus = [];
+  while (i < p.length) {
+    const un = p[i++];
+    if (un.length !== 1 || vus.includes(un)) faux();
+    vus.push(un);
+    const debut = i;
+    if (un === 'x') {
+      while (i < p.length && p[i].length <= 8) i++;
+      if (i === debut || i < p.length) faux();
+      x = '-x-' + p.slice(debut).join('-');
+    } else if (un === 'u') {
+      while (/^[a-z\d]{3,8}$/.test(p[i] || '')) { if (!attributs.includes(p[i])) attributs.push(p[i]); i++; }
+      while (/^[a-z\d][a-z]$/.test(p[i] || '')) {
+        const cle = p[i++], d = i;
+        while (/^[a-z\d]{3,8}$/.test(p[i] || '')) i++;
+        if (!(cle in u)) u[cle] = motCle(cle, p.slice(d, i).join('-'));
+      }
+      if (i === debut) faux();
+      attributs.sort();
+    } else if (un === 't') {
+      let langue = '';
+      if (LANGUE.test(p[i] || '')) { const [l, j] = identite(p, i); aliaser(l); i = j; langue = [l.l, l.s, l.r, ...l.v].filter(Boolean).join('-'); }
+      const champs = [];
+      while (/^[a-z]\d$/.test(p[i] || '')) {
+        const cle = p[i++], d = i;
+        while (/^[a-z\d]{3,8}$/.test(p[i] || '')) i++;
+        if (i === d) faux();
+        const v = p.slice(d, i).join('-');
+        champs.push(cle + '-' + (cle === 'm0' && v === 'names' ? 'prprname' : v));
+      }
+      if (i === debut) faux();
+      champs.sort();
+      ext.push(['t', langue, ...champs].filter(Boolean).join('-'));
+    } else {
+      while (/^[a-z\d]{2,8}$/.test(p[i] || '')) i++;
+      if (i === debut) faux();
+      ext.push([un, ...p.slice(debut, i)].join('-'));
+    }
+  }
+  return { l: t.l, s: majuscule(t.s) || undefined, r: t.r ? t.r.toUpperCase() : undefined, v: t.v.map((v) => '-' + v).join(''), a: attributs, u, e: ext, x };
+};
+// Valeur canonique d'un mot-clé `-u-`.
+const motCle = (cle, v) => {
+  if (v === 'yes' && (cle === 'kb' || cle === 'kc' || cle === 'kh' || cle === 'kk' || cle === 'kn')) return '';
+  const a = AL_VALEUR[cle];
+  return a && a.get(v) || (v === 'true' ? '' : v);
+};
+const ecrire = (t, sansU) => {
+  const u = sansU ? [] : [...(t.a || []), ...Object.keys(t.u).sort().map((k) => k + (t.u[k] && t.u[k] !== 'true' ? '-' + t.u[k] : ''))];
+  const e = [...t.e.map((x) => '-' + x), ...(u.length ? ['-u-' + u.join('-')] : [])].sort();
+  return t.l + (t.s ? '-' + t.s : '') + (t.r ? '-' + t.r : '') + t.v + e.join('') + t.x;
+};
+// Posé avec `Locale` : son étiquette, sans passer par `toString`.
+let ETIQUETTE;
+const canons = l => { if (l === undefined) return []; if (l === null) erreur(TypeError, 'Cannot convert undefined or null to object'); if (typeof l === 'string' || l instanceof Locale) l = [l]; const O = Object(l), n = Math.min(Math.max(Math.trunc(+O.length) || 0, 0), Number.MAX_SAFE_INTEGER), r = []; for (let k = 0; k < n; k++) { if (!(k in O)) continue; const x = O[k]; if (typeof x !== 'string' && !(x && typeof x === 'object')) erreur(TypeError, 'Incorrect locale information provided'); const s = ecrire(etiquette(typeof x === 'string' ? x : ETIQUETTE(x))); if (!r.includes(s)) r[r.length] = s; } return r; };
 const trouver = t => { const r = t.r ? t.l + '-' + t.r : t.l; for (const k of [r, VOISINES[r], t.s && VOISINES[t.l + '-' + t.s], ANCIENS[t.l] || t.l]) if (k && LOC.includes(k)) return k; return null; };
 const defaut = () => O.langue();
 // Langue retenue : [étiquette rendue, données, extensions -u-].
@@ -93,7 +192,7 @@ const preparerNombre = (l, o) => {
 };
 const chiffresRendus = (R, r) => { R.minimumIntegerDigits = r.mi; if (r.mode !== 's') { R.minimumFractionDigits = r.mf; R.maximumFractionDigits = r.xf; } if (r.mode !== 'f') { R.minimumSignificantDigits = r.ms; R.maximumSignificantDigits = r.xs; } };
 const finRendus = (R, r) => { R.roundingIncrement = r.ri; R.roundingMode = r.rm; R.roundingPriority = r.mode === 'c' ? 'morePrecision' : r.rp; R.trailingZeroDisplay = r.tz; return R; };
-function NumberFormat(l, o) { if (!new.target) return new NumberFormat(l, o); const e = preparerNombre(l, o); e.C = NumberFormat; etat.set(this, e); }
+function NumberFormat(l, o) { if (!new.target) return new NumberFormat(l, o); repli(this, NumberFormat, new.target); const e = preparerNombre(l, o); e.C = NumberFormat; etat.set(this, e); }
 const intervalle = (a, b, sep) => { const A = joindre(a), B = joindre(b); if (A === B) return [{ type: 'approximatelySign', value: '~', source: 'shared' }, ...a.map(x => ({ ...x, source: 'shared' }))]; return [...a.map(x => ({ ...x, source: 'startRange' })), { type: 'literal', value: sep, source: 'shared' }, ...b.map(x => ({ ...x, source: 'endRange' }))]; };
 const nombreDe = x => { if (typeof x === 'number' || typeof x === 'bigint' || typeof x === 'string') return x; if (x && typeof x === 'object') { x = x[Symbol.toPrimitive] ? x[Symbol.toPrimitive]('number') : x.valueOf(); if (typeof x === 'object') x = String(x); } return typeof x === 'string' || typeof x === 'bigint' ? x : Number(x); };
 const methodes = (C, m) => { for (const k of Reflect.ownKeys(m)) { const d = Object.getOwnPropertyDescriptor(m, k); d.enumerable = false; Object.defineProperty(C.prototype, k, d); } Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Intl.' + C.name, configurable: true }); Object.defineProperty(C, 'supportedLocalesOf', { value: { supportedLocalesOf(l) { const demandees = canons(l), o = arguments[1]; if (o !== undefined) { if (o === null) erreur(TypeError, 'Cannot convert undefined or null to object'); opt.n = C.name; opt(Object(o), 'localeMatcher', ['lookup', 'best fit']); } return demandees.filter(s => trouver(etiquette(s))); } }.supportedLocalesOf, writable: true, configurable: true }); Object.defineProperty(C, 'length', { value: C.name === 'DisplayNames' ? 2 : 0, configurable: true }); Object.defineProperty(C, 'prototype', { writable: false }); };
@@ -103,7 +202,7 @@ methodes(NumberFormat, {
   formatRange(a, b) { return joindre(this.formatRangeToParts(a, b)); }, formatRangeToParts(a, b) { const e = de(this, NumberFormat); if (a === undefined || b === undefined) erreur(TypeError, 'start or end is undefined'); a = nombreDe(a); b = nombreDe(b); if (Number.isNaN(Number(a)) || Number.isNaN(Number(b))) erreur(RangeError, 'Invalid argument'); const x = partsNombre(e, a), y = partsNombre(e, b); return intervalle(x, y, e.r.style === 'currency' || e.r.style === 'unit' ? ' – ' : e.d.l.startsWith('ja') || e.d.l.startsWith('ko') ? '~' : '–'); },
   resolvedOptions() { const { loc, r, nu } = de(this, NumberFormat), R = { locale: loc, numberingSystem: nu, style: r.style }; for (const k of ['currency', 'currencyDisplay', 'currencySign', 'unit', 'unitDisplay']) if (r[k] !== undefined) R[k] = r[k]; chiffresRendus(R, r); R.useGrouping = r.useGrouping; R.notation = r.notation; if (r.compactDisplay) R.compactDisplay = r.compactDisplay; R.signDisplay = r.signDisplay; return finRendus(R, r); },
 });
-function PluralRules(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.PluralRules requires 'new'"); opt.n = 'PluralRules'; o = objet(o); const [loc, d] = choisir(l), r = { type: opt(o, 'type', ['cardinal', 'ordinal'], 'cardinal') }; reglerChiffres(r, o, 0, 3); etat.set(this, { C: PluralRules, loc, d, r }); }
+function PluralRules(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.PluralRules requires 'new'"); repli(this, PluralRules, new.target); opt.n = 'PluralRules'; o = objet(o); const [loc, d] = choisir(l), r = { type: opt(o, 'type', ['cardinal', 'ordinal'], 'cardinal') }; reglerChiffres(r, o, 0, 3); etat.set(this, { C: PluralRules, loc, d, r }); }
 const pluriel = ({ d, r }, x) => { const D = decimal(Number(x)); if (D.nan || D.inf) return 'o'; const [i, f] = chiffresDe(r, serrer(r, D)); if (r.type === 'ordinal') { if (f) return 'o'; const s = d._po || (d._po = deplier(d.po)), n = +i; return n < 200 ? s[n] : s[100 + +i.slice(-2)]; } return categorie(d, i, f); };
 methodes(PluralRules, { select(x) { return CATS[pluriel(de(this, PluralRules), x)]; }, selectRange(a, b) { if (a === undefined || b === undefined) erreur(TypeError, 'start and end cannot be undefined'); if (Number.isNaN(+a) || Number.isNaN(+b)) erreur(RangeError, 'Invalid argument'); return CATS[pluriel(de(this, PluralRules), b)]; }, resolvedOptions() { const { loc, d, r } = de(this, PluralRules), R = { locale: loc, type: r.type, notation: 'standard' }; chiffresRendus(R, r); const s = new Set(r.type === 'ordinal' ? deplier(d.po) : d.c); R.pluralCategories = ['few', 'many', 'one', 'two', 'zero', 'other'].filter(c => [...s].some(x => CATS[x] === c)); return finRendus(R, r); } });
 
@@ -188,7 +287,7 @@ const partsDate = (e, t) => {
   } if (lit) R.push({ type: 'literal', value: lit }); return R;
 };
 const instant = x => { if (x === undefined) return Date.now(); const t = typeof x === 'object' && x instanceof Date ? x.getTime() : Number(x); return t !== t || Math.abs(t) > 864e13 ? erreur(RangeError, 'Invalid time value') : Math.trunc(t); };
-function DateTimeFormat(l, o) { if (!new.target) return new DateTimeFormat(l, o); const e = preparerDate(l, o, 'any', 'date'); e.C = DateTimeFormat; etat.set(this, e); }
+function DateTimeFormat(l, o) { if (!new.target) return new DateTimeFormat(l, o); repli(this, DateTimeFormat, new.target); const e = preparerDate(l, o, 'any', 'date'); e.C = DateTimeFormat; etat.set(this, e); }
 const memes = (e, a, b) => { const x = champs(e, a), y = champs(e, b); return x.y === y.y && x.mo === y.mo && x.j === y.j; };
 methodes(DateTimeFormat, {
   get format() { const e = de(this, DateTimeFormat); return lie(e, x => { const v = valeur(e, x); return joindre(partsDate(v[0], v[1])); }); }, formatToParts(x) { const v = valeur(de(this, DateTimeFormat), x); return partsDate(v[0], v[1]); }, formatRange(a, b) { return joindre(this.formatRangeToParts(a, b)); },
@@ -202,17 +301,17 @@ methodes(DateTimeFormat, {
 });
 
 // — Listes, temps relatif, noms —
-function ListFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.ListFormat requires 'new'"); opt.n = 'ListFormat'; o = objet(o); const [loc, d] = choisir(l); etat.set(this, { C: ListFormat, loc, d, t: opt(o, 'type', ['conjunction', 'disjunction', 'unit'], 'conjunction'), s: opt(o, 'style', ['long', 'short', 'narrow'], 'long') }); }
+function ListFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.ListFormat requires 'new'"); repli(this, ListFormat, new.target); opt.n = 'ListFormat'; o = objet(o); const [loc, d] = choisir(l); etat.set(this, { C: ListFormat, loc, d, t: opt(o, 'type', ['conjunction', 'disjunction', 'unit'], 'conjunction'), s: opt(o, 'style', ['long', 'short', 'narrow'], 'long') }); }
 const partsListe = ({ d, t, s }, l) => { l = [...l]; for (const x of l) if (typeof x !== 'string') erreur(TypeError, 'Iterable yielded ' + String(x) + ' which is not a string'); const q = lignes(d, 'li')[['conjunction', 'disjunction', 'unit'].indexOf(t) * 3 + ['long', 'short', 'narrow'].indexOf(s)].split('|'), n = l.length, R = []; l.forEach((x, i) => { if (i) { let v = n === 2 ? q[0] : i === n - 1 ? q[3] : i === 1 ? q[1] : q[2]; if (d.l.startsWith('es')) { if (/ y $/.test(v) && /^h?i(?!a|e|u)/i.test(x)) v = v.replace(' y ', ' e '); if (/ o $/.test(v) && /^(h?o|8)/i.test(x)) v = v.replace(' o ', ' u '); } R.push({ type: 'literal', value: v }); } R.push({ type: 'element', value: x }); }); return R; };
 methodes(ListFormat, { format(l) { return joindre(partsListe(de(this, ListFormat), l === undefined ? [] : l)); }, formatToParts(l) { return partsListe(de(this, ListFormat), l === undefined ? [] : l); }, resolvedOptions() { const e = de(this, ListFormat); return { locale: e.loc, type: e.t, style: e.s }; } });
 const UNITES_R = ['year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second'];
-function RelativeTimeFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.RelativeTimeFormat requires 'new'"); opt.n = 'RelativeTimeFormat'; o = objet(o); const [loc, d, u] = choisir(l), nu = numerotation(o, u, d); etat.set(this, { C: RelativeTimeFormat, loc: avecNu(loc, u, nu), d, nu, s: opt(o, 'style', ['long', 'short', 'narrow'], 'long'), n: opt(o, 'numeric', ['always', 'auto'], 'always'), F: { d, nu, r: preparerNombre(l).r } }); }
+function RelativeTimeFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.RelativeTimeFormat requires 'new'"); repli(this, RelativeTimeFormat, new.target); opt.n = 'RelativeTimeFormat'; o = objet(o); const [loc, d, u] = choisir(l), nu = numerotation(o, u, d); etat.set(this, { C: RelativeTimeFormat, loc: avecNu(loc, u, nu), d, nu, s: opt(o, 'style', ['long', 'short', 'narrow'], 'long'), n: opt(o, 'numeric', ['always', 'auto'], 'always'), F: { d, nu, r: preparerNombre(l).r } }); }
 const partsRelatif = (e, v, u) => {
   v = Number(v); if (!Number.isFinite(v)) erreur(RangeError, 'Invalid time value'); u = `${u}`.replace(/s$/, ''); const k = UNITES_R.indexOf(u); if (k < 0) erreur(RangeError, 'Invalid unit argument for format() \'' + u + "'"); const { d } = e, l = d.r.split('\n\n')[k].split('\n')[['long', 'short', 'narrow'].indexOf(e.s)].split('|'); if (e.n === 'auto' && Number.isInteger(v) && Math.abs(v) <= 2) { const s = l[4 + v]; if (s) return [{ type: 'literal', value: s }]; }
   const passe = v < 0 || Object.is(v, -0), n = partsNombre(e.F, Math.abs(v)), i = n.filter(p => p.type === 'integer').map(p => p.value).join('').replace(/\D/g, '') || '0', c = CHIFFRES[e.nu] ? pluriel({ d, r: e.F.r }, Math.abs(v)) : categorie(d, i, (n.find(p => p.type === 'fraction') || {}).value), t = gabarit(l[passe ? 0 : 1], d, c), j = t.indexOf('0'); if (j < 0) return [{ type: 'literal', value: t }]; const R = []; if (j) R.push({ type: 'literal', value: t.slice(0, j) }); for (const p of n) R.push({ ...p, unit: u }); if (j + 1 < t.length) R.push({ type: 'literal', value: t.slice(j + 1) }); return R;
 };
 methodes(RelativeTimeFormat, { format(v, u) { return joindre(partsRelatif(de(this, RelativeTimeFormat), v, u)); }, formatToParts(v, u) { return partsRelatif(de(this, RelativeTimeFormat), v, u); }, resolvedOptions() { const e = de(this, RelativeTimeFormat); return { locale: e.loc, style: e.s, numeric: e.n, numberingSystem: e.nu }; } });
-function DisplayNames(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.DisplayNames requires 'new'"); opt.n = 'DisplayNames'; const [loc, d] = choisir(l); if (o === undefined) erreur(TypeError, 'Required option "type" must not be undefined'); o = objet(o); opt(o, 'localeMatcher', ['lookup', 'best fit']); const t = opt(o, 'type', ['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField']); if (t === undefined) erreur(TypeError, 'Required option "type" must not be undefined'); etat.set(this, { C: DisplayNames, loc, d, t, s: opt(o, 'style', ['narrow', 'short', 'long'], 'long'), f: opt(o, 'fallback', ['code', 'none'], 'code'), ld: opt(o, 'languageDisplay', ['dialect', 'standard'], 'dialect') }); }
+function DisplayNames(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.DisplayNames requires 'new'"); repli(this, DisplayNames, new.target); opt.n = 'DisplayNames'; const [loc, d] = choisir(l); if (o === undefined) erreur(TypeError, 'Required option "type" must not be undefined'); o = objet(o); opt(o, 'localeMatcher', ['lookup', 'best fit']); const t = opt(o, 'type', ['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField']); if (t === undefined) erreur(TypeError, 'Required option "type" must not be undefined'); etat.set(this, { C: DisplayNames, loc, d, t, s: opt(o, 'style', ['narrow', 'short', 'long'], 'long'), f: opt(o, 'fallback', ['code', 'none'], 'code'), ld: opt(o, 'languageDisplay', ['dialect', 'standard'], 'dialect') }); }
 const nomDe = (d, k, liste, c) => { const m = d['_D' + k] || (d['_D' + k] = new Map(d[k].split('|').map((v, i) => [TETE[liste].split(' ')[i], v]))); return m.get(c); };
 methodes(DisplayNames, {
   of(c) {
@@ -240,11 +339,11 @@ const cleDe = (e, s) => {
 const ordre = (a, b) => { const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1; return a.length - b.length; }, sg = x => x < 0 ? -1 : x > 0 ? 1 : 0;
 const comparer = (e, a, b) => { if (a === b) return 0; const x = cleDe(e, a), y = cleDe(e, b); let r = ordre(x[0], y[0]); if (!r && e.s !== 'base' && e.s !== 'case') r = ordre(x[1], y[1]); if (!r && (e.s === 'variant' || e.s === 'case')) { r = ordre(x[2], y[2]); if (e.cf === 'upper') r = -r; } return sg(r); };
 const preparerOrdre = (l, o) => { opt.n = 'Collator'; o = objet(o); const [loc, d, u] = choisir(l), k = d.l.split('-')[0], t = REGLES[k]; if (t && !d._tl) d._tl = Object.fromEntries(t.split(' ').map(x => x.split('='))); opt(o, 'localeMatcher', ['lookup', 'best fit']); return { loc, d, taille: d._tl, usage: opt(o, 'usage', ['sort', 'search'], 'sort'), s: opt(o, 'sensitivity', ['base', 'accent', 'case', 'variant'], 'variant'), ign: o.ignorePunctuation === undefined ? k === 'th' : !!o.ignorePunctuation, num: o.numeric === undefined ? u.kn === '' || u.kn === 'true' : !!o.numeric, cf: opt(o, 'caseFirst', ['upper', 'lower', 'false'], u.kf || (k === 'da' ? 'upper' : 'false')) }; };
-function Collator(l, o) { if (!new.target) return new Collator(l, o); const e = preparerOrdre(l, o); e.C = Collator; etat.set(this, e); }
+function Collator(l, o) { if (!new.target) return new Collator(l, o); repli(this, Collator, new.target); const e = preparerOrdre(l, o); e.C = Collator; etat.set(this, e); }
 methodes(Collator, { get compare() { const e = de(this, Collator); return lie(e, (a, b) => comparer(e, String(a), String(b))); }, resolvedOptions() { const e = de(this, Collator); return { locale: e.loc, usage: e.usage, sensitivity: e.s, ignorePunctuation: e.ign, collation: 'default', numeric: e.num, caseFirst: e.cf }; } });
 
 // — Découpage du texte —
-function Segmenter(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.Segmenter requires 'new'"); opt.n = 'Segmenter'; o = objet(o); const [loc, d] = choisir(l); opt(o, 'localeMatcher', ['lookup', 'best fit']); etat.set(this, { C: Segmenter, loc, d, g: opt(o, 'granularity', ['grapheme', 'word', 'sentence'], 'grapheme') }); }
+function Segmenter(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.Segmenter requires 'new'"); repli(this, Segmenter, new.target); opt.n = 'Segmenter'; o = objet(o); const [loc, d] = choisir(l); opt(o, 'localeMatcher', ['lookup', 'best fit']); etat.set(this, { C: Segmenter, loc, d, g: opt(o, 'granularity', ['grapheme', 'word', 'sentence'], 'grapheme') }); }
 const COLLE = /^[\p{M}\u200d\u200c\ufe0f\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]$/u, IMAGE = /^\p{Extended_Pictographic}$/u, DRAPEAU = /^[\u{1f1e6}-\u{1f1ff}]$/u;
 const graphemes = s => { const R = []; let i = 0; while (i < s.length) { let c = String.fromCodePoint(s.codePointAt(i)), j = i + c.length; if (c === '\r' && s[j] === '\n') j++; else if (c > '\x1f') { const dr = DRAPEAU.test(c); let img = IMAGE.test(c), zw = false; if (dr && j < s.length) { const d = String.fromCodePoint(s.codePointAt(j)); if (DRAPEAU.test(d)) j += d.length; } while (j < s.length) { const k = s.charCodeAt(j); if (k < 0x300) break; const d = String.fromCodePoint(s.codePointAt(j)), a = c.charCodeAt(0), L = k >= 0x1100 && k < 0x1200; if (COLLE.test(d) || zw && img && IMAGE.test(d) || L && (a >= 0x1100 && a < 0x1200 || a >= 0xAC00 && a < 0xD7A4) && (k >= 0x1160 || a < 0x1160)) { zw = d === '\u200d'; j += d.length; } else break; } } R.push([i, j]); i = j; } return R; };
 const LET = /^[\p{L}\p{N}\p{M}_]$/u, CJK = /^[\p{Script=Han}\p{Script=Hiragana}]$/u, KATA = /^[\p{Script=Katakana}ー]$/u;
@@ -256,7 +355,7 @@ methodes(Segmenter, { segment(s) { const { g } = de(this, Segmenter); s = String
 
 // — Durées —
 const DUREES = ['years', 'months', 'weeks', 'days', 'hours', 'minutes', 'seconds', 'milliseconds', 'microseconds', 'nanoseconds'];
-function DurationFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.DurationFormat requires 'new'"); opt.n = 'DurationFormat'; o = objet(o); const [loc, d, u] = choisir(l); opt(o, 'localeMatcher', ['lookup', 'best fit']); const s = opt(o, 'style', ['long', 'short', 'narrow', 'digital'], 'short'), e = { C: DurationFormat, loc, d, l, s, nu: numerotation(o, u, d), u: {}, a: {} }; e.loc = avecNu(loc, u, e.nu); let avant = ''; for (const k of DUREES) { const i = DUREES.indexOf(k); let v = opt(o, k, i < 4 ? ['long', 'short', 'narrow'] : i < 7 ? ['long', 'short', 'narrow', 'numeric', '2-digit'] : ['long', 'short', 'narrow', 'numeric']), aff = 'always'; if (v === undefined) { if (s === 'digital') { if (i < 4 || i > 6) aff = 'auto'; v = i < 4 ? 'short' : 'numeric'; } else if (/numeric|2-digit/.test(avant)) { if (i < 7) aff = 'always'; else aff = 'auto'; v = 'numeric'; } else { aff = 'auto'; v = s; } } if (/numeric|2-digit/.test(avant) && (k === 'minutes' || k === 'seconds')) v = '2-digit'; e.u[k] = v; e.a[k] = opt(o, k + 'Display', ['auto', 'always'], aff); avant = v; } e.f = ent(o, 'fractionalDigits', 0, 9); etat.set(this, e); }
+function DurationFormat(l, o) { if (!new.target) erreur(TypeError, "Constructor Intl.DurationFormat requires 'new'"); repli(this, DurationFormat, new.target); opt.n = 'DurationFormat'; o = objet(o); const [loc, d, u] = choisir(l); opt(o, 'localeMatcher', ['lookup', 'best fit']); const s = opt(o, 'style', ['long', 'short', 'narrow', 'digital'], 'short'), e = { C: DurationFormat, loc, d, l, s, nu: numerotation(o, u, d), u: {}, a: {} }; e.loc = avecNu(loc, u, e.nu); let avant = ''; for (const k of DUREES) { const i = DUREES.indexOf(k); let v = opt(o, k, i < 4 ? ['long', 'short', 'narrow'] : i < 7 ? ['long', 'short', 'narrow', 'numeric', '2-digit'] : ['long', 'short', 'narrow', 'numeric']), aff = 'always'; if (v === undefined) { if (s === 'digital') { if (i < 4 || i > 6) aff = 'auto'; v = i < 4 ? 'short' : 'numeric'; } else if (/numeric|2-digit/.test(avant)) { if (i < 7) aff = 'always'; else aff = 'auto'; v = 'numeric'; } else { aff = 'auto'; v = s; } } if (/numeric|2-digit/.test(avant) && (k === 'minutes' || k === 'seconds')) v = '2-digit'; e.u[k] = v; e.a[k] = opt(o, k + 'Display', ['auto', 'always'], aff); avant = v; } e.f = ent(o, 'fractionalDigits', 0, 9); etat.set(this, e); }
 // Un objet ou un texte ISO 8601 → les dix champs, entiers, de même signe et bornés.
 const enDuree = x => {
   if (typeof x === 'string') x = globalThis.Temporal.Duration.from(x);
@@ -279,13 +378,42 @@ methodes(DurationFormat, { format(x) { return joindre(partsDuree(de(this, Durati
 const PROBABLES = 'en-Latn-US fr-Latn-FR de-Latn-DE es-Latn-ES it-Latn-IT pt-Latn-BR nl-Latn-NL sv-Latn-SE da-Latn-DK nb-Latn-NO no-Latn-NO nn-Latn-NO fi-Latn-FI pl-Latn-PL cs-Latn-CZ sk-Latn-SK hu-Latn-HU ro-Latn-RO bg-Cyrl-BG hr-Latn-HR sr-Cyrl-RS sl-Latn-SI uk-Cyrl-UA ru-Cyrl-RU be-Cyrl-BY el-Grek-GR tr-Latn-TR ja-Jpan-JP ko-Kore-KR zh-Hans-CN ar-Arab-EG he-Hebr-IL fa-Arab-IR ur-Arab-PK hi-Deva-IN bn-Beng-BD ta-Taml-IN te-Telu-IN id-Latn-ID ms-Latn-MY vi-Latn-VN th-Thai-TH ca-Latn-ES eu-Latn-ES gl-Latn-ES cy-Latn-GB ga-Latn-IE et-Latn-EE lv-Latn-LV lt-Latn-LT is-Latn-IS mt-Latn-MT sq-Latn-AL mk-Cyrl-MK bs-Latn-BA ka-Geor-GE hy-Armn-AM az-Latn-AZ kk-Cyrl-KZ uz-Latn-UZ sw-Latn-TZ af-Latn-ZA zu-Latn-ZA fil-Latn-PH'.split(' ').map(x => x.split('-'));
 const maxi = t => { if (t.l === 'zh' && !t.s && ['TW', 'HK', 'MO'].includes(t.r)) return { ...t, s: 'Hant' }; if (t.l === 'zh' && t.s === 'Hant' && !t.r) return { ...t, r: 'TW' }; const p = PROBABLES.find(x => x[0] === t.l) || (t.l === 'und' ? PROBABLES.find(x => (!t.r || x[2] === t.r) && (!t.s || x[1] === t.s)) || PROBABLES[0] : null); return p ? { ...t, l: t.l === 'und' ? p[0] : t.l, s: t.s || p[1], r: t.r || p[2] } : t; };
 class Locale {
-  #t; constructor(s, o) { if (typeof s !== 'string' && !(s && typeof s === 'object')) erreur(TypeError, 'First argument to Intl.Locale constructor can\'t be empty or missing'); opt.n = 'Locale'; const t = etiquette(String(s)); o = objet(o); const g = (k, x) => { const v = opt(o, k); if (v !== undefined && !x.test(v)) erreur(RangeError, 'Incorrect locale information provided'); return v; }; let v; if ((v = g('language', /^([a-z]{2,3}|[a-z]{5,8})$/i))) t.l = v.toLowerCase(); if ((v = g('script', /^[a-z]{4}$/i))) t.s = v[0].toUpperCase() + v.slice(1).toLowerCase(); if ((v = g('region', /^([a-z]{2}|\d{3})$/i))) t.r = v.toUpperCase(); for (const [k, c] of [['calendar', 'ca'], ['collation', 'co'], ['numberingSystem', 'nu'], ['firstDayOfWeek', 'fw']]) if ((v = g(k, /^[a-z\d]{1,8}(-[a-z\d]{3,8})*$/i)) !== undefined) t.u[c] = v.toLowerCase(); if ((v = opt(o, 'hourCycle', ['h11', 'h12', 'h23', 'h24'])) !== undefined) t.u.hc = v; if ((v = opt(o, 'caseFirst', ['upper', 'lower', 'false'])) !== undefined) t.u.kf = v; if (o.numeric !== undefined) t.u.kn = o.numeric ? '' : 'false'; this.#t = t; }
+  #t; constructor(s, o = undefined) {
+    repli(this, Locale, new.target);
+    if (typeof s !== 'string' && !(s && typeof s === 'object')) erreur(TypeError, 'First argument to Intl.Locale constructor can\'t be empty or missing');
+    opt.n = 'Locale';
+    let tag = `${s}`;
+    o = objet(o);
+    const t = etiquette(tag);
+    const lire = (k, x) => { const v = opt(o, k); if (v === undefined) return v; const b = v.toLowerCase(); if (!x.test(b)) faux(); return b; };
+    const l = lire('language', LANGUE), e = lire('script', ECRITURE), r = lire('region', REGION);
+    let v = opt(o, 'variants');
+    if (v !== undefined) { v = v.toLowerCase().split('-'); if (v.some((x, i) => !VARIANTE.test(x) || v.indexOf(x) !== i)) faux(); }
+    if (l || e || r || v) {
+      const n = aliaser({ l: l || t.l, s: e || (t.s || '').toLowerCase(), r: r || (t.r || '').toLowerCase(), v: v || t.v.split('-').slice(1) });
+      Object.assign(t, { l: n.l, s: majuscule(n.s) || undefined, r: n.r ? n.r.toUpperCase() : undefined, v: n.v.map((x) => '-' + x).join('') });
+    }
+    const mot = (cle, v) => { if (v !== undefined) t.u[cle] = motCle(cle, v); };
+    mot('ca', lire('calendar', TYPE));
+    mot('co', lire('collation', TYPE));
+    let j = opt(o, 'firstDayOfWeek');
+    if (j !== undefined) { j = j.toLowerCase(); j = { 0: 'sun', 1: 'mon', 2: 'tue', 3: 'wed', 4: 'thu', 5: 'fri', 6: 'sat', 7: 'sun' }[j] || j; if (!TYPE.test(j)) faux(); mot('fw', j); }
+    mot('hc', opt(o, 'hourCycle', ['h11', 'h12', 'h23', 'h24']));
+    mot('kf', opt(o, 'caseFirst', ['upper', 'lower', 'false']));
+    const num = o.numeric;
+    if (num !== undefined) t.u.kn = num ? '' : 'false';
+    mot('nu', lire('numberingSystem', TYPE));
+    this.#t = t;
+  }
+  static etiquetteDe(x) { return #t in x ? ecrire(x.#t) : String(x); }
   toString() { return ecrire(this.#t); } get baseName() { return ecrire({ ...this.#t, e: [], x: '' }, true); } get language() { return this.#t.l; } get script() { return this.#t.s; } get region() { return this.#t.r; } get calendar() { return this.#t.u.ca; } get collation() { return this.#t.u.co; } get numberingSystem() { return this.#t.u.nu; } get hourCycle() { return this.#t.u.hc; } get caseFirst() { return this.#t.u.kf; } get numeric() { const k = this.#t.u.kn; return k === '' || k === 'true'; } get firstDayOfWeek() { return this.#t.u.fw; } get variants() { return this.#t.v.slice(1) || undefined; }
   maximize() { return new Locale(ecrire(maxi(this.#t))); } minimize() { const t = this.#t, m = maxi(t), k = x => ecrire({ ...x, u: {}, e: [], x: '' }), c = k(m); for (const e of [{ l: m.l }, { l: m.l, r: m.r }, { l: m.l, s: m.s }]) if (k(maxi({ v: '', ...e })) === k({ ...m, v: '' })) return new Locale(ecrire({ ...t, s: undefined, r: undefined, ...e })); return new Locale(ecrire(m)); }
   #d() { const k = trouver(this.#t); return k ? donnees(k) : donnees('en'); }
   getTextInfo() { return { direction: ['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'dv', 'ckb', 'sd', 'ug'].includes(this.#t.l) || ['Arab', 'Hebr'].includes(this.#t.s) ? 'rtl' : 'ltr' }; } getWeekInfo() { const w = this.#d().wk || '167', r = maxi(this.#t).r, lundi = this.#t.u.fw; return { firstDay: lundi ? { mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7 }[lundi] : ['US', 'CA', 'JP', 'KR', 'TW', 'HK', 'IL', 'BR', 'MX', 'IN', 'ZA', 'PT', 'TH', 'ID', 'CO', 'PE', 'VE', 'PH'].includes(r) ? 7 : +w[0], weekend: [+w[1], +w[2]] }; }
   getHourCycles() { return this.#t.u.hc ? [this.#t.u.hc] : [this.#d().hc]; } getCalendars() { return [this.#t.u.ca || 'gregory']; } getCollations() { return [this.#t.u.co || 'emoji', 'eor']; } getNumberingSystems() { return [this.#t.u.nu || this.#d().nu || 'latn']; } getTimeZones() { return this.#t.r ? [] : undefined; }
 } Object.defineProperty(Locale.prototype, Symbol.toStringTag, { value: 'Intl.Locale', configurable: true });
+ETIQUETTE = Locale.etiquetteDe;
+delete Locale.etiquetteDe;
 
 const Intl = {}; for (const [k, v] of Object.entries({ getCanonicalLocales(l) { return canons(l); }, supportedValuesOf(k) { k = `${k}`; switch (k) { case 'calendar': return ['gregory']; case 'collation': return ['emoji', 'eor']; case 'currency': return TETE.monnaies.split(' '); case 'numberingSystem': return [...Object.keys(CHIFFRES), 'hanidec', 'latn'].sort(); case 'timeZone': return TETE.fuseaux.split(' '); case 'unit': return [...UNITES_OK]; } erreur(RangeError, 'Invalid key : ' + k); }, DateTimeFormat, NumberFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, Locale, DisplayNames, Segmenter, DurationFormat })) Object.defineProperty(Intl, k, { value: v, writable: true, configurable: true });
 Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
