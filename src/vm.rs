@@ -209,6 +209,8 @@ pub struct Vm {
     pub refus: bool,
     /// L'`eval` natif sur le point d'être appelé est un eval direct.
     pub(crate) eval_direct: bool,
+    /// `new.target` transmis à l'eval direct qui démarre.
+    pub(crate) cible_eval: V,
     pub hote: Option<std::rc::Rc<dyn Hote>>,
     /// Où reprendre après le chemin rapide : instruction et contexte.
     sortie: (*const u64, V),
@@ -292,7 +294,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -2007,7 +2009,7 @@ impl Vm {
     }
     /// Comme `evaluer`, avec le `this` du code évalué (celui de l'appelant pour un eval direct).
     pub(crate) fn evaluer_avec(&mut self, src: &str, ceci: V) -> Res {
-        self.evaluer_dans(src, ceci, compile::Evalue { externes: vec![] }, 0)
+        self.evaluer_dans(src, ceci, compile::Evalue { externes: vec![], contexte: Default::default() }, 0)
     }
     /// Comme `evaluer_avec`, sous le contexte `ctx` où vivent les variables que nomme `e`.
     pub(crate) fn evaluer_dans(&mut self, src: &str, ceci: V, e: compile::Evalue, ctx: V) -> Res {
@@ -2015,6 +2017,12 @@ impl Vm {
         let p = compile::compiler_pour(src, self, d, Some(&e)).map_err(|e| self.erreur(&if e.contains("SyntaxError") { e } else { format!("SyntaxError: {e}") }))?;
         let f = self.installer(&p);
         self.t.ev(f, 4, ctx);
+        if let Some(c) = self.cadres.last().filter(|_| e.contexte.fonction) {
+            // `super` et `new.target` sont ceux de l'appelant.
+            let (maison, nt) = (self.t.l(c.fon, 7), c.nt);
+            self.t.ev(f, 7, maison);
+            self.cible_eval = if nt == 0 { INDEF } else { nt };
+        }
         self.appeler(f, ceci, &[])
     }
     fn est_eval(&self, f: V) -> bool {
@@ -2030,7 +2038,7 @@ impl Vm {
     }
     /// Variables que voit l'eval direct en cours, et le contexte de son appelant.
     pub(crate) fn portee_eval(&mut self) -> (compile::Evalue, V) {
-        let mut e = compile::Evalue { externes: vec![] };
+        let mut e = compile::Evalue { externes: vec![], contexte: Default::default() };
         let Some(c) = self.cadres.last().copied() else { return (e, 0) };
         // L'instruction d'appel est la précédente ; la liste, celle d'avant.
         if c.pc >= 2 {
@@ -2038,6 +2046,12 @@ impl Vm {
             if i as u16 == Op::PorteeEval as u16 {
                 let k = self.t.l(self.t.l(c.code, 2), 2 + (i >> 32) as usize);
                 for x in self.rust(k).split('\u{2}') {
+                    if let Some(f) = x.strip_prefix('\u{3}') {
+                        let f: u16 = f.parse().unwrap_or(0);
+                        let cx = &mut e.contexte;
+                        (cx.fonction, cx.methode, cx.champ, cx.derive) = (f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0);
+                        continue;
+                    }
                     let mut x = x.splitn(3, '\u{1}');
                     let (Some(n), Some(i), Some(nom)) = (x.next(), x.next(), x.next()) else { continue };
                     e.externes.push((nom.into(), n.parse().unwrap_or(0), i.parse().unwrap_or(0)));
@@ -3064,6 +3078,11 @@ impl Vm {
                     }
                     s!(a, VRAI);
                 }
+                Op::NouveauPrive => {
+                    decoder!(a, bb, c);
+                    let d = self.t.l(cs, 2 + (i >> 32) as usize);
+                    s!(a, objets::symbole(self, d, true));
+                }
                 Op::DansAvec => {
                     decoder!(a, bb, c);
                     let (x, o) = (g!(bb), g!(c));
@@ -3727,7 +3746,9 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (f, o) = (g!(a), g!(bb));
                     self.t.ev(f, 7, o);
-                    self.definir(o, self.rac[rac::S_CHAMPS], f, CACHEE);
+                    if c == 0 {
+                        self.definir(o, self.rac[rac::S_CHAMPS], f, CACHEE);
+                    }
                 }
                 Op::Champs => {
                     decoder!(a, bb, c);
@@ -3764,6 +3785,11 @@ impl Vm {
                             ou!(self.jouer());
                         }
                     }
+                }
+                Op::CibleEval => {
+                    decoder!(a, bb, c);
+                    s!(a, self.cible_eval);
+                    self.cible_eval = INDEF;
                 }
                 Op::NouvCible => {
                     decoder!(a, bb, c);

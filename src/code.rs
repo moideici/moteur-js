@@ -137,6 +137,8 @@ pub enum Op {
     /// a ← super[r[b]]
     LireSuper,
     NouvCible,
+    /// a ← `new.target` de l'appelant de l'eval direct.
+    CibleEval,
     /// super[a] = b
     EcrireSuper,
     /// Mode strict : la variable globale n doit exister.
@@ -152,6 +154,8 @@ pub enum Op {
     AsyncDebut,
     /// a ← liaison c de la table de liens b.
     LireImport,
+    /// a ← nom privé neuf, décrit par la constante bc.
+    NouveauPrive,
     /// `Dans` pour un `with` : `Symbol.unscopables` compte.
     DansAvec,
     /// a ← la fonction qui réalise `import()`.

@@ -100,6 +100,10 @@ struct Cadre<'a> {
     fleche: bool,
     /// Constructeur d'une classe dérivée.
     derive: bool,
+    /// Initialiseur de champ.
+    champ: bool,
+    /// Où les fléchées lisent `new.target`.
+    nouv_cible: Option<Lieu>,
     /// Fonction trop longue pour des sauts sur 16 bits : chacun en passe par un saut sur 32 bits.
     long: bool,
     /// Code d'`eval` : registre de la valeur rendue (la dernière instruction qui en a une).
@@ -153,7 +157,13 @@ struct Comp<'a, 'g> {
     /// Sauts des `?.` en cours, par chaîne.
     chaines: Vec<Vec<usize>>,
     /// Classes ouvertes : identité et noms privés.
-    classes: Vec<(u32, Vec<String>)>,
+    /// Noms privés visibles, classe par classe.
+    classes: Vec<Vec<(String, Prive)>>,
+    /// Contexte de l'eval direct en cours de compilation.
+    eval: Contexte,
+    en_eval: bool,
+    /// `new.target` de l'appelant d'un eval direct.
+    cible: Option<Rg>,
     /// Drapeaux de la prochaine fonction ; `champs` : elle commence par initialiser ceux de l'objet.
     extra: u32,
     champs: bool,
@@ -189,10 +199,25 @@ fn arene(source: usize) -> Allocator {
     }
     al
 }
+#[derive(Clone)]
+enum Prive {
+    Litteral(String),
+    Ctx(u16, u16),
+}
 /// Code passé à `eval`.
 pub struct Evalue {
     /// Variables de l'appelant d'un eval direct : nom, contextes à remonter, rang.
     pub externes: Vec<(String, u16, u16)>,
+    /// Où est écrit l'eval direct : ce qu'il a le droit de nommer.
+    pub contexte: Contexte,
+}
+#[derive(Default, Clone)]
+pub struct Contexte {
+    pub fonction: bool,
+    pub methode: bool,
+    /// Initialiseur de champ : ni `arguments` ni `super()`.
+    pub champ: bool,
+    pub derive: bool,
 }
 pub fn compiler(src: &str, g: &mut dyn Globales, decalage: u32) -> E<Programme> {
     compiler_pour(src, g, decalage, None)
@@ -239,12 +264,26 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
     let opt = oxc_parser::ParseOptions { parse_regular_expression: true, ..Default::default() };
     let sorte = if module.is_some() { SourceType::mjs() } else { SourceType::default().with_script(true) };
     let r = oxc_parser::Parser::new(&al, src, sorte).with_options(opt).parse();
-    if let Some(e) = r.diagnostics.first() {
+    // Ce que l'appelant d'un eval direct autorise, l'analyseur, qui ne le voit pas, le refuse.
+    let cx = eval.map(|e| e.contexte.clone()).unwrap_or_default();
+    let externes = eval.map_or(&[][..], |e| &e.externes[..]);
+    let prives: Vec<&str> = externes.iter().filter_map(|x| x.0.strip_prefix('#')).collect();
+    let permis = |e: &str| {
+        (cx.fonction && e.contains("new.target")) || (cx.methode && e.contains("'super'")) || prives.iter().any(|n| e.contains(&format!("'#{n}'")) || e.contains(&format!("`#{n}`")))
+    };
+    if let Some(e) = r.diagnostics.iter().find(|e| !permis(&e.to_string())) {
         return Err(format!("SyntaxError: {e}"));
     }
     let prog = al.alloc(r.program);
+    if eval.is_some() {
+        let mut v = Interdits::default();
+        v.visit_program(prog);
+        if (cx.champ && v.arguments) || ((cx.champ || !cx.derive) && v.super_appel) {
+            return Err("SyntaxError: interdit dans cet eval".into());
+        }
+    }
     let sem = SemanticBuilder::new().with_check_syntax_error(true).build(prog);
-    if let Some(e) = sem.diagnostics.first() {
+    if let Some(e) = sem.diagnostics.iter().find(|e| !permis(&e.to_string())) {
         return Err(format!("SyntaxError: {e}"));
     }
     let mut sc = sem.semantic.into_scoping();
@@ -288,18 +327,29 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
+    for (lus, apres) in d.defauts {
+        for r in lus {
+            if let Some(s) = sc.get_reference(r).symbol_id().filter(|s| apres.contains(s)) {
+                tot.insert(s);
+            }
+        }
+    }
     for (s, debut) in d.classes {
         if sc.get_resolved_reference_ids(s).iter().any(|r| d.lues.get(r.index()).is_some_and(|&p| p < debut)) {
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
     c.h().long = longues.contains(&0);
     for (nom, remonte, rang) in eval.iter().flat_map(|e| &e.externes) {
         c.externes.entry(nom.clone()).or_insert((niveaux - remonte, *rang));
+    }
+    if eval.is_some() {
+        let p = c.externes.iter().filter_map(|(n, &(niveau, rang))| Some((n.strip_prefix('#')?.to_string(), Prive::Ctx(niveau, rang)))).collect();
+        c.classes.push(p);
     }
     if let Some(m) = module {
         let fait = c.module(prog, &mut m.1);
@@ -336,6 +386,11 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
         c.h().f.drapeaux |= F_LAXE;
     }
     if eval.is_some() {
+        if cx.fonction {
+            let t = c.reg();
+            c.emet(Op::CibleEval, t, 0, 0);
+            c.cible = Some(t);
+        }
         let r = c.imm(None, INDEF);
         c.declarer(Some(racine), &[]);
         c.h().valeur = Some(r);
@@ -387,6 +442,22 @@ impl<'a> Visit<'a> for AttendHaut {
     fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 }
+/// `arguments` et `super()` écrits hors de toute fonction à part entière.
+#[derive(Default)]
+struct Interdits {
+    arguments: bool,
+    super_appel: bool,
+}
+impl<'a> Visit<'a> for Interdits {
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        self.arguments |= i.name == "arguments";
+    }
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.super_appel |= matches!(c.callee, Expression::Super(_));
+        walk::walk_call_expression(self, c);
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+}
 /// Variables de bloc, avec la fin de leur déclaration.
 #[derive(Default)]
 struct Declarations {
@@ -397,6 +468,10 @@ struct Declarations {
     /// Appels écrits `eval(…)`.
     evals: Vec<ReferenceId>,
     aiguillages: FxHashSet<ScopeId>,
+    /// Usages dans un paramètre par défaut, avec les paramètres pas encore initialisés à cet endroit.
+    defauts: Vec<(Vec<ReferenceId>, Vec<SymbolId>)>,
+    /// Usages rencontrés dans le paramètre en cours de visite.
+    dans_param: Option<Vec<ReferenceId>>,
     /// Position de chaque usage.
     lues: Vec<u32>,
     /// Usages dans un initialiseur de champ ou un bloc statique, qui sont compilés en fonctions.
@@ -410,6 +485,9 @@ impl<'a> Visit<'a> for Declarations {
                 self.lues.resize(r.index() + 1, u32::MAX)
             }
             self.lues[r.index()] = i.span.start;
+        }
+        if let Some(l) = &mut self.dans_param {
+            l.extend(i.reference_id.get());
         }
         if self.dans_champ > 0 {
             self.champs.extend(i.reference_id.get());
@@ -428,6 +506,28 @@ impl<'a> Visit<'a> for Declarations {
             }
         }
         walk::walk_call_expression(self, c);
+    }
+    fn visit_formal_parameters(&mut self, p: &FormalParameters<'a>) {
+        let defauts = p.items.iter().any(|x| x.initializer.is_some() || !matches!(x.pattern, BindingPattern::BindingIdentifier(_)));
+        if !defauts {
+            return walk::walk_formal_parameters(self, p);
+        }
+        for (i, x) in p.items.iter().enumerate() {
+            let avant = self.dans_param.replace(vec![]);
+            walk::walk_formal_parameter(self, x);
+            let lus = std::mem::replace(&mut self.dans_param, avant).unwrap();
+            if !lus.is_empty() {
+                let mut apres: Vec<SymbolId> = p.items[i..].iter().flat_map(|x| x.pattern.get_binding_identifiers()).filter_map(|b| b.symbol_id.get()).collect();
+                apres.extend(p.rest.iter().flat_map(|r| r.rest.argument.get_binding_identifiers()).filter_map(|b| b.symbol_id.get()));
+                if let Some(l) = &mut self.dans_param {
+                    l.extend(&lus);
+                }
+                self.defauts.push((lus, apres));
+            }
+        }
+        if let Some(r) = &p.rest {
+            self.visit_binding_rest_element(&r.rest);
+        }
     }
     fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
         self.visit_property_key(&p.key);
@@ -489,7 +589,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, valeur: None, long: self.longues.contains(&source.0) });
+        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -822,7 +922,7 @@ impl<'a> Comp<'a, '_> {
     }
     fn corps_fonction(&mut self, scope: ScopeId, params: &'a FormalParameters<'a>, corps: &'a [Statement<'a>], expr: Option<&'a Expression<'a>>, propre: Option<SymbolId>, champs: bool) -> E {
         /// `arguments` : lu directement, lu depuis une fléchée.
-        struct Args(bool, bool, u32);
+        struct Args(bool, bool, u32, bool);
         impl<'a> Visit<'a> for Args {
             fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
                 if i.name == "arguments" {
@@ -832,7 +932,11 @@ impl<'a> Comp<'a, '_> {
                 // Le code évalué peut le lire : il vit dans un contexte.
                 if i.name == "eval" {
                     (self.0, self.1) = (true, true);
+                    self.3 |= self.2 > 0;
                 }
+            }
+            fn visit_new_target(&mut self, _: &oxc_ast::ast::NewTarget) {
+                self.3 |= self.2 > 0;
             }
             fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
             fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
@@ -845,11 +949,21 @@ impl<'a> Comp<'a, '_> {
         let mut args = None;
         let mut partage = false;
         if !fleche {
-            let mut va = Args(false, false, 0);
+            let mut va = Args(false, false, 0, false);
             corps.iter().for_each(|s| va.visit_statement(s));
             va.visit_formal_parameters(params);
             if let Some(e) = expr {
                 va.visit_expression(e);
+            }
+            if va.3 {
+                // Une fléchée lit le `new.target` d'ici : il vit dans un contexte.
+                let r = self.reg();
+                self.emet(Op::NouvCible, r, 0, 0);
+                self.emet32(Op::OuvrirCtx, 0, 1);
+                self.h().ctx += 1;
+                let l = Lieu::Ctx(self.h().ctx, 0);
+                self.ecrire(l, r);
+                self.h().nouv_cible = Some(l);
             }
             if va.0 {
                 self.h().f.drapeaux |= F_ARGUMENTS;
@@ -892,13 +1006,13 @@ impl<'a> Comp<'a, '_> {
             }
         }
         for &(s, r) in &simples {
-            if !self.captures.contains(&s) {
+            if !self.captures.contains(&s) && !self.tot.contains(&s) {
                 self.lieux.insert(s, Lieu::Reg(r));
             }
         }
         self.declarer(Some(scope), &[]);
         for &(s, r) in &simples {
-            if self.captures.contains(&s) {
+            if self.captures.contains(&s) && !self.tot.contains(&s) {
                 let l = self.lieux[&s];
                 self.ecrire(l, r);
             }
@@ -923,20 +1037,35 @@ impl<'a> Comp<'a, '_> {
         }
         for (i, p) in params.items.iter().enumerate() {
             let r = i as u16 + 1;
+            // Lu trop tôt par un défaut : il ne quitte la zone morte qu'ici.
+            let tardif = matches!(&p.pattern, BindingPattern::BindingIdentifier(b) if self.tot.contains(&b.symbol_id.get().unwrap()));
             if let Some(e) = &p.initializer {
                 let j = self.emet(Op::SautPasIndef, r, 0, 0);
                 match &p.pattern {
                     BindingPattern::BindingIdentifier(b) => self.nommer_vers(e, &b.name, r)?,
                     _ => self.vers(e, r)?,
                 }
-                if let BindingPattern::BindingIdentifier(b) = &p.pattern {
+                if let (BindingPattern::BindingIdentifier(b), false) = (&p.pattern, tardif) {
                     let l = self.lieux[&b.symbol_id.get().unwrap()];
                     self.ecrire(l, r);
                 }
                 self.poser(vec![j])?;
             }
+            if let (BindingPattern::BindingIdentifier(b), true) = (&p.pattern, tardif) {
+                let l = self.lieux[&b.symbol_id.get().unwrap()];
+                self.ecrire(l, r);
+            }
             if !matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
                 self.motif(&p.pattern, r)?;
+            }
+        }
+        if let Some(r) = &params.rest {
+            if let BindingPattern::BindingIdentifier(b) = &r.rest.argument {
+                let s = b.symbol_id.get().unwrap();
+                if self.tot.contains(&s) {
+                    let l = self.lieux[&s];
+                    self.ecrire(l, params.items.len() as u16 + 1);
+                }
             }
         }
         if gen {
@@ -1949,15 +2078,30 @@ impl<'a> Comp<'a, '_> {
     }
 
     // ---- classes ----
-    fn prive(&self, n: &str) -> E<String> {
-        let c = self.classes.iter().rev().find(|c| c.1.iter().any(|x| x == n)).ok_or("nom privé inconnu")?;
-        Ok(format!("\0#{n}@{}", c.0))
+    /// Le nom privé `#n` : écrit dans le code pour une classe évaluée une seule fois, sinon lu dans le
+    /// contexte de la classe, qui en crée un neuf à chaque évaluation.
+    fn prive(&mut self, n: &str) -> E<Cle> {
+        let p = self.classes.iter().rev().flatten().find(|x| x.0 == n).ok_or("nom privé inconnu")?.1.clone();
+        Ok(match p {
+            Prive::Litteral(k) => Cle::Nom(k),
+            Prive::Ctx(niveau, rang) => Cle::Reg(self.lire(Lieu::Ctx(niveau, rang), None)),
+        })
+    }
+    /// La fonction qui donne leur sens à `super`, `new.target` et `arguments` : la plus proche non fléchée.
+    fn contexte(&self) -> Contexte {
+        match self.c.iter().rposition(|c| !c.fleche) {
+            Some(i) if i > 0 => {
+                let c = &self.c[i];
+                Contexte { fonction: true, methode: c.f.drapeaux & (F_METHODE | F_CLASSE) != 0, champ: c.champ, derive: c.derive }
+            }
+            _ => self.eval.clone(),
+        }
     }
     /// Clé d'un membre de classe ou d'objet, dans un registre.
     fn cle_membre(&mut self, k: &'a PropertyKey<'a>) -> E<Rg> {
         if let PropertyKey::PrivateIdentifier(p) = k {
-            let n = self.prive(&p.name)?;
-            return Ok(self.texte(None, &n));
+            let k = self.prive(&p.name)?;
+            return Ok(self.registre_cle(k));
         }
         match nom_cle(k) {
             Some(n) => Ok(self.texte(None, &n)),
@@ -1992,7 +2136,10 @@ impl<'a> Comp<'a, '_> {
         let mut prives = vec![];
         for m in &c.body.body {
             if let Some(PropertyKey::PrivateIdentifier(p)) = m.property_key() {
-                prives.push(p.name.to_string());
+                // Un `get` et un `set` de même nom n'en font qu'un.
+                if !prives.iter().any(|x| x == p.name.as_str()) {
+                    prives.push(p.name.to_string());
+                }
             }
         }
         // Le résultat reste après la fermeture du contexte de la classe.
@@ -2002,7 +2149,26 @@ impl<'a> Comp<'a, '_> {
             self.vers(s, parent)?;
         }
         let ouvert = self.declarer(c.scope_id.get(), &[]);
-        self.classes.push((c.span.start + self.decalage, prives));
+        // Évaluée plusieurs fois, ou contenant un `eval` qui devra les retrouver.
+        let repetee = !prives.is_empty() && (self.c.len() > 1 || !self.h().boucles.is_empty() || self.src[c.span.start as usize..c.span.end as usize].contains("eval"));
+        let id = c.span.start + self.decalage;
+        if repetee {
+            self.emet32(Op::OuvrirCtx, 0, prives.len() as u32);
+            self.h().ctx += 1;
+            let niveau = self.h().ctx;
+            let r = self.reg();
+            for (i, n) in prives.iter().enumerate() {
+                let k = self.constante(Constante::Texte(format!("#{n}")));
+                self.emet32(Op::NouveauPrive, r, k);
+                self.ecrire(Lieu::Ctx(niveau, i as u16), r);
+            }
+            self.classes.push(prives.into_iter().enumerate().map(|(i, n)| (n, Prive::Ctx(niveau, i as u16))).collect());
+        } else {
+            self.classes.push(prives.into_iter().map(|n| {
+                let k = format!("\0#{n}@{id}");
+                (n, Prive::Litteral(k))
+            }).collect());
+        }
         let f = self.reg();
         let proto = self.reg();
         let derive = c.heritage.is_some();
@@ -2103,19 +2269,30 @@ impl<'a> Comp<'a, '_> {
                 continue;
             }
             let x = self.interne("", c.span, F_METHODE, |s| {
+                s.h().champ = true;
                 for m in c.body.body.iter().filter(|m| est_champ(m, st)) {
                     let sauve = s.h().libre;
                     match m {
                         ClassElement::PropertyDefinition(p) => {
+                            let mut cle = None;
                             let nom = match &p.key {
-                                PropertyKey::PrivateIdentifier(q) => Some(s.prive(&q.name)?),
+                                PropertyKey::PrivateIdentifier(q) => match s.prive(&q.name)? {
+                                    Cle::Nom(n) => Some(n),
+                                    k => {
+                                        cle = Some(s.registre_cle(k));
+                                        Some(format!("#{}", q.name))
+                                    }
+                                },
                                 k => nom_cle(k).filter(|n| !chiffre(n)),
                             };
                             let v = match &p.value {
                                 Some(e) => s.nommer(e, nom.as_deref().unwrap_or("").trim_start_matches('\0').split('@').next().unwrap(), None)?,
                                 None => s.imm(None, INDEF),
                             };
-                            match (nom, rang(p)) {
+                            match (nom.filter(|_| cle.is_none()), rang(p)) {
+                                _ if cle.is_some() => {
+                                    s.emet(Op::DefinirEl, 0, cle.unwrap(), v);
+                                }
                                 (Some(n), _) => {
                                     let c = s.cache(&n, Usage::Definir)?;
                                     s.emet(Op::Definir, 0, v, c);
@@ -2149,6 +2326,8 @@ impl<'a> Comp<'a, '_> {
                 let t = self.reg();
                 self.emet(Op::Copie, b, x, 0);
                 self.emet(Op::Copie, t, f, 0);
+                // `super` y désigne le parent de la classe.
+                self.emet(Op::PoserChamps, b, f, 1);
                 self.emet(Op::Appel, x, b, 0);
             }
         }
@@ -2157,6 +2336,10 @@ impl<'a> Comp<'a, '_> {
             self.h().ctx -= 1;
         }
         self.classes.pop();
+        if repetee {
+            self.emet(Op::FermerCtx, 1, 0, 0);
+            self.h().ctx -= 1;
+        }
         self.emet(Op::Copie, res, f, 0);
         self.fermer(ouvert);
         self.h().libre = res + 1;
@@ -2393,7 +2576,8 @@ impl<'a> Comp<'a, '_> {
             MemberExpression::PrivateFieldExpression(p) => {
                 let o = self.expr(&p.object)?;
                 self.facultatif(p.optional, o)?;
-                Ok((o, Cle::Nom(self.prive(&p.field.name)?)))
+                let k = self.prive(&p.field.name)?;
+                Ok((o, k))
             }
             MemberExpression::ComputedMemberExpression(c) if c.optional => {
                 let o = self.reg();
@@ -2639,9 +2823,21 @@ impl<'a> Comp<'a, '_> {
             }
         }
         for (nom, &(n, i)) in &self.externes {
-            if !vus.contains(nom) {
+            if !vus.contains(nom) && !nom.starts_with('#') {
                 l.push(format!("{}\u{1}{i}\u{1}{nom}", ctx - n));
             }
+        }
+        for (nom, p) in self.classes.iter().rev().flatten() {
+            if let Prive::Ctx(n, i) = p {
+                if vus.insert(format!("#{nom}")) {
+                    l.push(format!("{}\u{1}{i}\u{1}#{nom}", ctx - n));
+                }
+            }
+        }
+        let c = self.contexte();
+        let drapeaux = c.fonction as u16 | (c.methode as u16) << 1 | (c.champ as u16) << 2 | (c.derive as u16) << 3;
+        if drapeaux != 0 {
+            l.push(format!("\u{3}{drapeaux}"));
         }
         if !l.is_empty() {
             let k = self.constante(Constante::Texte(l.join("\u{2}")));
@@ -2929,7 +3125,7 @@ impl<'a> Comp<'a, '_> {
                             if let Expression::Identifier(i) = a {
                                 let l = self.lieu(i)?;
                                 // Une variable déclarée ne s'efface pas.
-                                let declaree = i.reference_id.get().is_some_and(|r| self.sc.get_reference(r).symbol_id().is_some());
+                                let declaree = !self.en_eval && i.reference_id.get().is_some_and(|r| self.sc.get_reference(r).symbol_id().is_some());
                                 if let Lieu::Avec(n) = l {
                                     let r = dest!();
                                     self.par_avec(n, |s, o, k| {
@@ -3212,15 +3408,24 @@ impl<'a> Comp<'a, '_> {
             }
             Expression::NewTarget(_) => {
                 let r = dest!();
-                self.emet(Op::NouvCible, r, 0, 0);
+                let ici = self.c.iter().rposition(|c| !c.fleche).unwrap_or(0);
+                match (self.c[ici].nouv_cible.filter(|_| ici + 1 < self.c.len()), self.cible.filter(|_| ici == 0)) {
+                    (Some(l), _) => self.copie_lieu(l, r),
+                    (None, Some(t)) if self.c.len() == 1 => {
+                        self.emet(Op::Copie, r, t, 0);
+                    }
+                    _ => {
+                        self.emet(Op::NouvCible, r, 0, 0);
+                    }
+                }
                 r
             }
             Expression::PrivateInExpression(p) => {
-                let n = self.prive(&p.left.name)?;
                 let r = dest!();
                 let sauve = self.h().libre;
                 let o = self.expr(&p.right)?;
-                let k = self.texte(None, &n);
+                let k = self.prive(&p.left.name)?;
+                let k = self.registre_cle(k);
                 self.emet(Op::Dans, r, k, o);
                 self.h().libre = sauve;
                 r
@@ -3252,6 +3457,10 @@ impl<'a> Comp<'a, '_> {
         self.lire_membre(r, o, &k)?;
         self.h().libre = sauve;
         Ok(())
+    }
+    fn copie_lieu(&mut self, l: Lieu, r: Rg) {
+        let t = self.lire(l, Some(r));
+        self.copie(t, Some(r));
     }
     fn registre_cle(&mut self, k: Cle) -> Rg {
         match k {
