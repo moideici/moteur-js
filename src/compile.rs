@@ -33,11 +33,19 @@ enum Lieu {
 }
 /// Cases réservées au début du contexte d'un module : table des liens, `export default`, `import.meta`.
 pub const CASES_MODULE: u16 = 3;
+fn phase_de(p: Option<ImportPhase>) -> u8 {
+    match p {
+        None => 0,
+        Some(ImportPhase::Source) => 1,
+        Some(ImportPhase::Defer) => 2,
+    }
+}
 /// Ce que la liaison doit savoir d'un module compilé.
 #[derive(Default)]
 pub struct Module {
-    /// Modules demandés : adresse écrite et type d'attribut (vide sans `with`).
-    pub requetes: Vec<(String, String)>,
+    /// Modules demandés : adresse écrite, type d'attribut (vide sans `with`) et phase (0 ordinaire,
+    /// 1 `import source`, 2 `import defer`).
+    pub requetes: Vec<(String, String, u8)>,
     /// Imports, dans l'ordre de la table : requête, nom importé (`None` : l'espace de noms).
     pub imports: Vec<(u32, Option<String>)>,
     /// Exports locaux : nom exporté, rang dans le contexte.
@@ -118,6 +126,9 @@ struct Table<T>(Vec<Option<T>>);
 impl<T> Table<T> {
     fn get(&self, s: &SymbolId) -> Option<&T> {
         self.0[s.index()].as_ref()
+    }
+    fn remove(&mut self, s: &SymbolId) {
+        self.0[s.index()] = None;
     }
     fn insert(&mut self, s: SymbolId, v: T) {
         self.0[s.index()] = Some(v);
@@ -495,6 +506,13 @@ impl<'a> Visit<'a> for AttendHaut {
     }
     fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
+/// Toutes les références d'une expression.
+struct Usages(Vec<ReferenceId>);
+impl<'a> Visit<'a> for Usages {
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        self.0.extend(i.reference_id.get());
+    }
 }
 /// Un `eval(…)` écrit dans cette fonction même.
 struct EvalDirect(bool);
@@ -1277,7 +1295,7 @@ impl<'a> Comp<'a, '_> {
     }
     fn module(&mut self, prog: &'a Program<'a>, m: &mut Module) -> E {
         let racine = self.sc.root_scope_id();
-        let requete = |m: &mut Module, s: &str, w: &Option<oxc_allocator::Box<'a, WithClause<'a>>>| -> E<u32> {
+        let requete = |m: &mut Module, s: &str, w: &Option<oxc_allocator::Box<'a, WithClause<'a>>>, phase: u8| -> E<u32> {
             let mut sorte = String::new();
             let mut vus = vec![];
             for a in w.iter().flat_map(|w| &w.with_entries) {
@@ -1294,7 +1312,7 @@ impl<'a> Comp<'a, '_> {
                 sorte = a.value.value.as_str().unwrap_or_default().to_string();
                 vus.push(cle);
             }
-            let r = (s.to_string(), sorte);
+            let r = (s.to_string(), sorte, phase);
             Ok(match m.requetes.iter().position(|x| *x == r) {
                 Some(i) => i as u32,
                 None => {
@@ -1313,11 +1331,12 @@ impl<'a> Comp<'a, '_> {
                 Statement::ExportAllDeclaration(d) => (d.source.value.as_str().unwrap_or_default(), &d.with_clause),
                 _ => continue,
             };
-            let q = requete(m, s, w)?;
+            let phase = match st {
+                Statement::ImportDeclaration(d) => phase_de(d.phase),
+                _ => 0,
+            };
+            let q = requete(m, s, w, phase)?;
             let Statement::ImportDeclaration(d) = st else { continue };
-            if d.phase.is_some() {
-                return Err("SyntaxError: import à une phase inconnue".into());
-            }
             // Ni `as` ni `from` ne s'écrivent avec des échappements.
             let entre = |a: u32, b: u32| &self.src[a as usize..b as usize];
             let fin = d.specifiers.iter().flatten().last().map(|x| x.span().end);
@@ -1416,11 +1435,11 @@ impl<'a> Comp<'a, '_> {
                     }
                 }
                 Statement::ExportFromDeclaration(d) => {
-                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause)?;
+                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause, 0)?;
                     m.indirects.extend(d.specifiers.iter().map(|x| (x.exported.name().to_string(), q, Some(x.local.name().to_string()))));
                 }
                 Statement::ExportAllDeclaration(d) => {
-                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause)?;
+                    let q = requete(m, d.source.value.as_str().unwrap_or_default(), &d.with_clause, 0)?;
                     match &d.exported {
                         Some(n) => m.indirects.push((n.name().to_string(), q, None)),
                         None => m.etoiles.push(q),
@@ -1868,7 +1887,26 @@ impl<'a> Comp<'a, '_> {
     }
     #[allow(clippy::too_many_arguments)]
     fn pour(&mut self, etiq: Option<String>, g: &'a ForStatementLeft<'a>, d: &'a Expression<'a>, corps: &'a Statement<'a>, sc: Option<ScopeId>, debut: Op, suite: Op) -> E {
-        let o = self.expr(d)?;
+        // Les noms que déclare l'en-tête sont en zone morte pendant l'expression parcourue.
+        let caches: Vec<SymbolId> = sc.map_or(vec![], |sc| {
+            let mut v = Usages(vec![]);
+            v.visit_expression(d);
+            let lus: Vec<SymbolId> = v.0.iter().filter_map(|&r| self.sc.get_reference(r).symbol_id()).collect();
+            self.sc.iter_bindings_in(sc).filter(|s| lus.contains(s) && !self.lieux.contains_key(s)).collect()
+        });
+        let o = if caches.is_empty() {
+            self.expr(d)?
+        } else {
+            let o = self.reg();
+            caches.iter().for_each(|&s| self.tot.insert(s));
+            let ouvert = self.declarer(sc, &[]);
+            self.vers(d, o)?;
+            self.fermer(ouvert);
+            for s in sc.into_iter().flat_map(|sc| self.sc.iter_bindings_in(sc).collect::<Vec<_>>()) {
+                self.lieux.remove(&s);
+            }
+            o
+        };
         let it = self.reg();
         self.reg();
         self.reg();
@@ -2114,6 +2152,11 @@ impl<'a> Comp<'a, '_> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(o) => {
+                // `{}` face à `null` ou `undefined` lève aussi.
+                if o.properties.is_empty() {
+                    let v = self.texte(None, "");
+                    self.emet(Op::LireEl, v, r, v);
+                }
                 let reste = o.rest.as_ref().map(|x| (x, self.cles_reste(r, o.properties.len())));
                 for (i, q) in o.properties.iter().enumerate() {
                     let sauve = self.h().libre;
@@ -2132,6 +2175,7 @@ impl<'a> Comp<'a, '_> {
                                 self.poser(vec![j])?;
                             }
                             let l = self.lieu(&p.binding)?;
+                            self.controler(&p.binding, l);
                             self.affecter_nom(&p.binding, l, v);
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
@@ -2629,10 +2673,22 @@ impl<'a> Comp<'a, '_> {
         Ok(())
     }
     fn increment(&mut self, u: &'a UpdateExpression<'a>, prefixe: bool) -> E<Rg> {
-        let n = if u.operator == UpdateOperator::Increment { 1i16 } else { -1 } as u16;
+        let n_ = if u.operator == UpdateOperator::Increment { 1i16 } else { -1 } as u16;
+        let n = n_;
         match &u.argument {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(i) => {
                 let l = self.lieu(i)?;
+                if let Some(n) = self.sous_with(l) {
+                    let x = self.resoudre_avec(n);
+                    let v = self.reg();
+                    self.lire_resolu(v, i, &x)?;
+                    let avant = self.reg();
+                    self.emet(Op::Numerique, avant, v, 0);
+                    let d = self.reg();
+                    self.emet(Op::Inc, d, avant, n_);
+                    self.ecrire_resolu(d, i, &x)?;
+                    return Ok(if prefixe { d } else { avant });
+                }
                 self.controler(i, l);
                 let r = self.lire(l, None);
                 let mut avant = r;
@@ -2648,6 +2704,7 @@ impl<'a> Comp<'a, '_> {
             c => {
                 let m = c.as_member_expression().ok_or("cible")?;
                 let (o, k) = self.membre(m)?;
+                let k = self.cle_une_fois(o, k);
                 let v = self.reg();
                 self.lire_membre(v, o, &k)?;
                 let avant = self.reg();
@@ -2738,6 +2795,7 @@ impl<'a> Comp<'a, '_> {
         match c {
             AssignmentTarget::AssignmentTargetIdentifier(i) => {
                 let l = self.lieu(i)?;
+                self.controler(i, l);
                 self.affecter_nom(i, l, r);
                 Ok(())
             }
@@ -3477,6 +3535,7 @@ impl<'a> Comp<'a, '_> {
                 self.lire_membre(x, v, &Cle::Nom("done".into()))?;
                 self.lire_membre(v, v, &Cle::Nom("value".into()))?;
                 let fin = self.emet(Op::SautV, x, 0, 0);
+                let ceder = self.ici();
                 let e = self.emet(Op::Essayer, 0, 0, 0);
                 self.emet(Op::Ceder, v, v, 0);
                 self.emet(Op::FinEssai, 1, 0, 0);
@@ -3485,10 +3544,32 @@ impl<'a> Comp<'a, '_> {
                 self.poser(vec![e])?;
                 // Exception ou retour demandés de l'extérieur : l'itérateur intérieur les reçoit.
                 self.emet(Op::Attrape, v, 0, 0);
-                self.emet(Op::Deleguer, v, it, 1);
-                let s = self.emet(Op::Saut, 0, 0, 0);
-                self.viser(s, suite)?;
-                self.poser(vec![fin])?;
+                let mut fins = vec![fin];
+                if agen {
+                    // Le résultat est attendu avant de savoir si le retour demandé a lieu.
+                    let recu = self.reg();
+                    self.emet(Op::Copie, recu, v, 0);
+                    self.emet(Op::Deleguer, v, it, 2);
+                    self.attendre(v, v);
+                    self.emet(Op::VerifIterateur, v, 0, 0);
+                    self.lire_membre(x, v, &Cle::Nom("done".into()))?;
+                    self.lire_membre(v, v, &Cle::Nom("value".into()))?;
+                    // Un itérateur ordinaire peut rendre des promesses.
+                    let synchrone = self.emet(Op::SautF, it + 2, 0, 0);
+                    self.attendre(v, v);
+                    self.poser(vec![synchrone])?;
+                    let j = self.emet(Op::SautV, x, 0, 0);
+                    let s = self.emet(Op::Saut, 0, 0, 0);
+                    self.viser(s, ceder)?;
+                    self.poser(vec![j])?;
+                    self.emet(Op::DelegueRetour, v, recu, 0);
+                    fins.push(self.emet(Op::Saut, 0, 0, 0));
+                } else {
+                    self.emet(Op::Deleguer, v, it, 1);
+                    let s = self.emet(Op::Saut, 0, 0, 0);
+                    self.viser(s, suite)?;
+                }
+                self.poser(fins)?;
                 self.emet(Op::Copie, t, v, 0);
                 self.copie(t, d)
             }
@@ -3544,14 +3625,11 @@ impl<'a> Comp<'a, '_> {
                 r
             }
             Expression::ImportExpression(x) => {
-                if x.phase.is_some() {
-                    return Err("SyntaxError: import à une phase inconnue".into());
-                }
                 let r = dest!();
                 let sauve = self.h().libre;
                 let base = self.reg();
                 let ceci = self.reg();
-                let [a, b, o] = [(); 3].map(|_| self.reg());
+                let [a, b, o, ph] = [(); 4].map(|_| self.reg());
                 self.emet(Op::Importateur, base, 0, 0);
                 self.imm(Some(ceci), INDEF);
                 let adresse = self.adresse.clone();
@@ -3563,7 +3641,8 @@ impl<'a> Comp<'a, '_> {
                         self.imm(Some(o), INDEF);
                     }
                 }
-                self.emet(Op::Appel, r, base, 3);
+                self.imm(Some(ph), crate::tas::ent(phase_de(x.phase) as i32));
+                self.emet(Op::Appel, r, base, 4);
                 self.h().libre = sauve;
                 r
             }
@@ -3638,11 +3717,108 @@ impl<'a> Comp<'a, '_> {
             _ => r,
         }
     }
+    /// Sous un `with` : rang de la référence à résoudre une fois, avant le membre droit.
+    fn sous_with(&self, l: Lieu) -> Option<u32> {
+        match l {
+            Lieu::Avec(n) if self.avecs[n as usize].1.iter().any(|x| !x.1) => Some(n),
+            _ => None,
+        }
+    }
+    /// L'objet `with` qui porte le nom, ou `undefined`.
+    fn resoudre_avec(&mut self, n: u32) -> (Rg, Cle, Lieu) {
+        let (nom, o, l) = self.avecs[n as usize].clone();
+        let obj = self.reg();
+        self.imm(Some(obj), INDEF);
+        let mut fins = vec![];
+        for (x, _) in o {
+            let sauve = self.h().libre;
+            let y = self.lire(x, None);
+            let k = self.texte(None, &nom);
+            self.emet(Op::DansAvec, k, k, y);
+            let j = self.emet(Op::SautF, k, 0, 0);
+            self.emet(Op::Copie, obj, y, 0);
+            fins.push(self.emet(Op::Saut, 0, 0, 0));
+            let _ = self.poser(vec![j]);
+            self.h().libre = sauve;
+        }
+        let _ = self.poser(fins);
+        (obj, Cle::Nom(nom), l)
+    }
+    /// L'objet porte-t-il encore le nom ? En mode strict, sa disparition lève.
+    fn encore_la(&mut self, x: &(Rg, Cle, Lieu)) -> E {
+        let sauve = self.h().libre;
+        let Cle::Nom(nom) = &x.1 else { return Ok(()) };
+        let k = self.texte(None, nom);
+        self.emet(Op::Dans, k, k, x.0);
+        if self.h().f.drapeaux & F_LAXE == 0 {
+            let j = self.emet(Op::SautV, k, 0, 0);
+            let t = self.imm(None, TROU);
+            self.emet(Op::Verifier, t, 0, 0);
+            self.poser(vec![j])?;
+        }
+        self.h().libre = sauve;
+        Ok(())
+    }
+    fn lire_resolu(&mut self, d: Rg, i: &IdentifierReference, x: &(Rg, Cle, Lieu)) -> E {
+        let j = self.emet(Op::SautIndef, x.0, 0, 0);
+        self.encore_la(x)?;
+        self.lire_membre(d, x.0, &x.1)?;
+        let f = self.emet(Op::Saut, 0, 0, 0);
+        self.poser(vec![j])?;
+        self.controler(i, x.2);
+        let r = self.lire(x.2, Some(d));
+        self.copie(r, Some(d));
+        self.poser(vec![f])
+    }
+    fn ecrire_resolu(&mut self, r: Rg, i: &IdentifierReference, x: &(Rg, Cle, Lieu)) -> E {
+        let j = self.emet(Op::SautIndef, x.0, 0, 0);
+        self.encore_la(x)?;
+        self.ecrire_membre(x.0, &x.1, r)?;
+        let f = self.emet(Op::Saut, 0, 0, 0);
+        self.poser(vec![j])?;
+        self.controler(i, x.2);
+        self.affecter_nom(i, x.2, r);
+        self.poser(vec![f])
+    }
+    fn affectation_avec(&mut self, a: &'a AssignmentExpression<'a>, i: &'a IdentifierReference<'a>, n: u32) -> E<Rg> {
+        let x = self.resoudre_avec(n);
+        let d = self.reg();
+        if a.operator == AssignmentOperator::Assign {
+            self.nommer_vers(&a.right, &i.name, d)?;
+            self.ecrire_resolu(d, i, &x)?;
+            return Ok(d);
+        }
+        self.lire_resolu(d, i, &x)?;
+        if let Some(op) = a.operator.to_logical_operator() {
+            let j = self.emet(match op { LogicalOperator::And => Op::SautF, LogicalOperator::Or => Op::SautV, _ => Op::SautPasRien }, d, 0, 0);
+            self.nommer_vers(&a.right, &i.name, d)?;
+            self.ecrire_resolu(d, i, &x)?;
+            self.poser(vec![j])?;
+            return Ok(d);
+        }
+        self.calcul(a.operator.to_binary_operator().unwrap(), d, d, &a.right, None)?;
+        self.ecrire_resolu(d, i, &x)?;
+        Ok(d)
+    }
+    /// `o[k] op= v` : la clé n'est convertie qu'une fois, et pas avant que `o` soit un objet.
+    fn cle_une_fois(&mut self, o: Rg, k: Cle) -> Cle {
+        match k {
+            Cle::Reg(k) => {
+                let t = self.reg();
+                self.emet(Op::CleDe, t, k, o);
+                Cle::Reg(t)
+            }
+            k => k,
+        }
+    }
     fn affectation(&mut self, a: &'a AssignmentExpression<'a>) -> E<Rg> {
         let logique = a.operator.to_logical_operator();
         if let AssignmentTarget::AssignmentTargetIdentifier(i) = &a.left {
             let l = self.lieu(i)?;
             let l0 = l;
+            if let Some(n) = self.sous_with(l) {
+                return self.affectation_avec(a, i, n);
+            }
             if a.operator == AssignmentOperator::Assign {
                 let surveillee = self.surveillee(i);
                 let r = self.nommer(&a.right, &i.name, match l { Lieu::Reg(r) if !surveillee => Some(r), _ => None })?;
@@ -3689,6 +3865,7 @@ impl<'a> Comp<'a, '_> {
             self.ecrire_membre(o, &k, r)?;
             return Ok(r);
         }
+        let k = self.cle_une_fois(o, k);
         let v = self.reg();
         self.lire_membre(v, o, &k)?;
         if let Some(op) = logique {

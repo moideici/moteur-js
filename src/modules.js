@@ -21,7 +21,7 @@
   // Adresse et type d'attribut → module, ou promesse du module, ou son échec, toujours le même.
   const registre = new M();
   const nouveau = (u, sorte, texte) => {
-    const m = { u, statut: 0, deps: null, corps: null, fn: null, requetes: [], imports: [], locaux: new M(), indirects: new M(), etoiles: [], attend: false, cases: new M(), ns: null, caseNs: null, err: null, cap: null, asynchrone: false, parents: [], restants: 0, dfs: 0, anc: 0, racine: null };
+    const m = { u, statut: 0, deps: null, corps: null, fn: null, requetes: [], imports: [], locaux: new M(), indirects: new M(), etoiles: [], attend: false, cases: new M(), ns: null, caseNs: null, nsD: null, caseD: null, err: null, cap: null, asynchrone: false, parents: [], restants: 0, dfs: 0, anc: 0, racine: null };
     if (sorte === 'json' || sorte === 'text' || sorte === 'bytes') {
       m.statut = 2; m.cases.set(1, cellule(sorte === 'json' ? JP(texte) : sorte === 'text' ? texte : octets(texte))); m.locaux.set('default', 1);
       return m;
@@ -99,7 +99,7 @@
       return c;
     }
     const x = m.indirects.get(nom);
-    if (x !== undefined) return x[2] === null ? caseEspace(m.deps[x[1]]) : resoudreExport(m.deps[x[1]], x[2], vus);
+    if (x !== undefined) return x[2] === null ? (m.requetes[x[1]][2] === 2 ? caseDifferee : caseEspace)(m.deps[x[1]]) : resoudreExport(m.deps[x[1]], x[2], vus);
     if (nom === 'default') return null;
     let etoile = null;
     for (let i = 0; i < m.etoiles.length; i++) {
@@ -126,11 +126,13 @@
     return c;
   };
 
-  const espace = (m) => {
-    if (m.ns !== null) return m.ns;
+  // `differe` : l'espace de `import defer`, qui évalue le module au premier accès à un nom.
+  const espace = (m, differe) => {
+    const garde = differe === true ? 'nsD' : 'ns';
+    if (m[garde] !== null) return m[garde];
     const liaisons = new M(), cible = create(null), presents = [];
     const propre = (k) => { const c = liaisons.get(k); return c === undefined ? undefined : { value: lire(c), writable: true, enumerable: true, configurable: false }; };
-    m.ns = new P(cible, {
+    const pieges = {
       __proto__: null,
       getPrototypeOf: () => null,
       setPrototypeOf: (t, p) => p === null,
@@ -148,20 +150,36 @@
       set: () => false,
       deleteProperty: (t, k) => typeof k === 'symbol' ? R.deleteProperty(t, k) : !liaisons.has(k),
       ownKeys: () => [...presents, T],
-    });
+    };
+    if (differe === true) {
+      // Les symboles et `then` se lisent sans rien évaluer.
+      for (const nom of ['getOwnPropertyDescriptor', 'defineProperty', 'has', 'get', 'deleteProperty']) {
+        const f = pieges[nom];
+        pieges[nom] = (t, k, d) => {
+          if (typeof k === 'symbol' || k === 'then') return R[nom](t, k, d === m[garde] ? t : d);
+          executerMaintenant(m);
+          return f(t, k, d);
+        };
+      }
+      const f = pieges.ownKeys;
+      pieges.ownKeys = () => { executerMaintenant(m); return f(); };
+    }
+    m[garde] = new P(cible, pieges);
     const noms = nomsExportes(m, new S()).sort();
     for (let i = 0; i < noms.length; i++) {
+      if (differe === true && noms[i] === 'then') continue;
       const c = resoudreExport(m, noms[i], []);
       if (c === null || c === AMBIGU) continue;
       presents.push(noms[i]);
       liaisons.set(noms[i], c);
       defineProperty(cible, noms[i], { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: false });
     }
-    defineProperty(cible, T, { __proto__: null, value: 'Module' });
+    defineProperty(cible, T, { __proto__: null, value: differe === true ? 'Deferred Module' : 'Module' });
     preventExtensions(cible);
-    return m.ns;
+    return m[garde];
   };
   const caseEspace = (m) => m.caseNs || (m.caseNs = cellule(espace(m)));
+  const caseDifferee = (m) => m.caseD || (m.caseD = cellule(espace(m, true)));
 
   // Instancie tout le graphe, puis relie les imports.
   const lier = (racine) => {
@@ -178,12 +196,40 @@
       for (const x of m.indirects.values()) if (x[2] !== null) exiger(m.deps[x[1]], x[2], m.requetes[x[1]][0]);
       const l = [];
       for (let i = 0; i < m.imports.length; i++) {
-        const [q, nom] = m.imports[i];
-        l.push(nom === null ? caseEspace(m.deps[q]) : exiger(m.deps[q], nom, m.requetes[q][0]));
+        const [q, nom] = m.imports[i], phase = m.requetes[q][2];
+        // Un module de texte JavaScript n'a pas de forme « source ».
+        if (phase === 1) throw new SE(`Source phase import is not available for module '${m.requetes[q][0]}'`);
+        l.push(phase === 2 && nom === null ? caseDifferee(m.deps[q]) : nom === null ? caseEspace(m.deps[q]) : exiger(m.deps[q], nom, m.requetes[q][0]));
       }
       liens(m.corps, l);
     }
     for (const m of graphe) m.statut = 2;
+  };
+
+  // Les modules à `await` au premier niveau qu'atteint `m` et qui ne sont pas encore évalués.
+  const attendus = (m, vus, l) => {
+    if (vus.has(m)) return;
+    vus.add(m);
+    if (m.statut === 3 || m.statut === 5) return;
+    if (m.attend) { if (l.indexOf(m) < 0) l.push(m); return; }
+    for (const d of m.deps || []) attendus(d, vus, l);
+  };
+  // Le module peut-il être évalué tout de suite, sans rien attendre ?
+  const pret = (m, vus) => {
+    if (vus.has(m)) return true;
+    vus.add(m);
+    if (m.statut === 5) return true;
+    if (m.statut === 3 || m.statut === 4 || m.attend) return false;
+    for (const d of m.deps || []) if (!pret(d, vus)) return false;
+    return true;
+  };
+  const executerMaintenant = (m) => {
+    if (m.statut !== 5) {
+      if (!pret(m, new S())) throw new TE('Deferred module is not ready for synchronous evaluation');
+      puis(evaluer(m), () => {}, () => {});
+    }
+    const err = m.err || (m.racine || m).err;
+    if (err !== null) throw err.e;
   };
 
   // Évaluation : parcours de Tarjan ; statut 3 en cours, 4 en attente asynchrone, 5 évalué.
@@ -194,7 +240,13 @@
     if (m.statut === 3) return index;
     m.statut = 3; m.dfs = index; m.anc = index; m.restants = 0; index++;
     pile.push(m);
-    for (let d of m.deps || []) {
+    // D'un module différé, seul ce qui attend (`await` au premier niveau) est évalué tout de suite.
+    const deps = [];
+    for (let i = 0; m.deps !== null && i < m.deps.length; i++) {
+      if (m.requetes[i][2] === 2) attendus(m.deps[i], new S(), deps);
+      else if (m.requetes[i][2] === 0 && deps.indexOf(m.deps[i]) < 0) deps.push(m.deps[i]);
+    }
+    for (let d of deps) {
       index = interne(d, pile, index);
       if (d.statut === 3) { if (d.anc < m.anc) m.anc = d.anc; } else { d = d.racine || d; if (d.err !== null) throw d.err.e; }
       if (d.asynchrone !== false && d.asynchrone !== true) { m.restants++; d.parents.push(m); }
@@ -258,11 +310,23 @@
   };
 
   // Lie et évalue ; rend la promesse de `suite(m)`.
-  const mener = (obtenir, suite, apres, charge, lance) => {
+  const mener = (obtenir, suite, apres, charge, lance, differe) => {
     const c = promesse();
     const relier = (m) => {
       try {
-        const finir = () => { try { lier(m); if (charge !== undefined) charge(); const p = evaluer(m); if (lance !== undefined) lance(); puis(p, () => c.ok(suite(m)), c.ko); } catch (x) { c.ko(x); } };
+        const finir = () => { try {
+          lier(m);
+          if (differe === true) {
+            const l = [];
+            attendus(m, new S(), l);
+            let reste = l.length + 1;
+            const un = () => { if (--reste === 0) c.ok(suite(m)); };
+            for (const x of l) puis(evaluer(x), un, c.ko);
+            un();
+            return;
+          }
+          if (charge !== undefined) charge(); const p = evaluer(m); if (lance !== undefined) lance(); puis(p, () => c.ok(suite(m)), c.ko);
+        } catch (x) { c.ko(x); } };
         const g = chargerGraphe(m);
         if (g !== undefined) puis(g, finir, c.ko); else if (apres) puis(undefined, finir, c.ko); else finir();
       } catch (x) { c.ko(x); }
@@ -290,11 +354,17 @@
     return sorte;
   };
   return {
-    importer(ref, specificateur, options) {
+    importer(ref, specificateur, options, phase) {
       let s, sorte;
       try { s = `${specificateur}`; sorte = sorteDe(options); } catch (x) { const c = promesse(); c.ko(x); return c.p; }
       // L'espace de noms qui a un `then` est attendu comme tel, d'après la norme.
-      return mener(() => demander(ref, s, sorte), espace, true);
+      if (phase === 1) {
+        const c = promesse();
+        const refuser = () => c.ko(new SE(`Source phase import is not available for module '${s}'`));
+        try { const m = demander(ref, s, sorte); if (m.statut !== undefined) puis(undefined, refuser, c.ko); else puis(m, refuser, c.ko); } catch (x) { c.ko(x); }
+        return c.p;
+      }
+      return mener(() => demander(ref, s, sorte), (m) => espace(m, phase === 2), true, undefined, undefined, phase === 2);
     },
     // `charge` : appelée dès que le graphe est là et relié, avant de l'évaluer ; `lance` : dès que c'est commencé.
     executer(adresse, charge, lance) { return mener(() => charger(adresse, ''), () => undefined, false, charge, lance); },

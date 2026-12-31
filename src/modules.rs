@@ -36,8 +36,8 @@ pub fn compiler(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     m.non_geres.extend(p.non_geres.iter().cloned());
     let f = m.installer(&p);
     let mut l = vec![];
-    for (s, t) in &info.requetes {
-        let x = [texte(m, s), texte(m, t)];
+    for (s, t, ph) in &info.requetes {
+        let x = [texte(m, s), texte(m, t), ent(*ph as i32)];
         l.push(tableau(m, &x));
     }
     let requetes = tableau(m, &l);
@@ -152,7 +152,7 @@ pub fn fichier(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 /// `import(spécificateur, options)` écrit par la page ; le référent est glissé par le compilateur.
 pub fn importer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let x = [a(m, b, n, 0), a(m, b, n, 1), a(m, b, n, 2)];
+    let x = [a(m, b, n, 0), a(m, b, n, 1), a(m, b, n, 2), a(m, b, n, 3)];
     let o = m.modules()?;
     let f = m.lire_nom(o, "importer")?;
     m.appeler(f, o, &x)

@@ -156,6 +156,12 @@ pub enum Op {
     LireImport,
     /// a ← nom privé neuf, décrit par la constante bc.
     NouveauPrive,
+    /// a doit être le résultat d'un itérateur : un objet.
+    VerifIterateur,
+    /// Délégation finie après une exception ou un retour (b) : un retour rend a.
+    DelegueRetour,
+    /// a ← clé bb convertie, sauf si l'objet c est `null` ou `undefined` (la lecture lèvera d'abord).
+    CleDe,
     /// `Dans` pour un `with` : `Symbol.unscopables` compte.
     DansAvec,
     /// a ← la fonction qui réalise `import()`.

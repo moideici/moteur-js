@@ -876,6 +876,25 @@
   });
 
   // ---- ensembles ----
+  // La pile d'une erreur se lit par un accesseur de `Error.prototype` ; les erreurs seules en ont une.
+  {
+    const estObjet = (x) => x !== null && (typeof x === 'object' || typeof x === 'function');
+    const home = Error.prototype, { defineProperty: definir, getOwnPropertyDescriptor: propre } = Object, TE = TypeError;
+    const d = propre({
+      get stack() { if (!estObjet(this)) throw new TE('Error.prototype.stack getter called on non-object'); return N.pile(this); },
+      set stack(v) {
+        if (!estObjet(this)) throw new TE('Error.prototype.stack setter called on non-object');
+        if (typeof v !== 'string') throw new TE('Error stack must be a string');
+        if (this === home) throw new TE('Cannot assign to Error.prototype.stack');
+        if (propre(this, 'stack') === undefined) {
+          definir(this, 'stack', { value: v, writable: true, enumerable: true, configurable: true });
+        } else this.stack = v;
+      },
+    }, 'stack');
+    definir(home, 'stack', { get: d.get, set: d.set, enumerable: false, configurable: true });
+    const { isError } = { isError(v) { return N.pile(v) !== undefined; } };
+    definir(Error, 'isError', { value: isError, writable: true, enumerable: false, configurable: true });
+  }
   // `%ThrowTypeError%`, qui garde `caller`, `arguments` et le `callee` strict.
   {
     const lanceur = (0, () => { throw new TypeError("'caller', 'callee' and 'arguments' are restricted"); });

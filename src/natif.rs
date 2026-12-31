@@ -1150,6 +1150,7 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
     n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
+    n(IN, "pile", pile),
     // Temporal.
     n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
     // Modules.
@@ -1175,6 +1176,14 @@ fn nommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = m.t.plat(s);
     m.redefinir(f, c, s, CACHEE | crate::vm::LECTURE);
     Ok(INDEF)
+}
+/// Pile d'appels d'une vraie erreur, ou `undefined`.
+fn pile(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let e = a(m, b, n, 0);
+    if !m.t.est_objet(e) || m.t.est(e, k::PROXY) {
+        return Ok(INDEF);
+    }
+    Ok(m.propre(e, m.rac[rac::S_PILE]).unwrap_or(INDEF))
 }
 fn peut_attendre(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     Ok(bool_v(m.peut_attendre))
@@ -1260,7 +1269,7 @@ pub fn installer(m: &mut Vm) {
         let n = m.nom(n);
         m.definir(sy, n, s, CACHEE);
     }
-    for i in [rac::S_INTERNE, rac::S_CHAMPS] {
+    for i in [rac::S_INTERNE, rac::S_CHAMPS, rac::S_PILE] {
         m.rac[i] = symbole(m, INDEF, true);
     }
     // `Number.prototype` est lui-même le nombre 0 ; de même pour les booléens et les textes.

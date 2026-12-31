@@ -114,7 +114,9 @@ pub mod rac {
     pub const LANCEUR: usize = 146;
     pub const A_CALLER: usize = 147;
     pub const A_ARGUMENTS: usize = 148;
-    pub const N: usize = 149;
+    /// Clé cachée de la pile d'appels d'une erreur.
+    pub const S_PILE: usize = 149;
+    pub const N: usize = 150;
 }
 
 #[derive(Clone, Copy)]
@@ -1136,7 +1138,7 @@ impl Vm {
         let n = if self.t.est_texte(n) { self.rust(n) } else { "Error".into() };
         let s = if message == INDEF || self.t.est_objet(message) { String::new() } else { self.rust(message) };
         let e = self.t.texte(&format!("{n}{}{s}{l}", if s.is_empty() { "" } else { ": " }));
-        self.definir(o, self.rac[rac::A_STACK], e, CACHEE);
+        self.definir(o, self.rac[rac::S_PILE], e, CACHEE);
         if message != INDEF {
             self.definir(o, self.rac[rac::A_MESSAGE], message, CACHEE);
         }
@@ -1841,7 +1843,8 @@ impl Vm {
             return Ok(self.caractere(o, val_ent(c) as u32));
         }
         if matches!(o, INDEF | NUL) {
-            let s = self.rust(c);
+            // La clé d'un objet n'est pas convertie : la lecture lève d'abord.
+            let s = if self.t.est_objet(c) { "[object]".to_string() } else { self.rust(c) };
             let c = self.nom(&s);
             return self.lire(o, c);
         }
@@ -2003,7 +2006,12 @@ impl Vm {
                             self.pousser(y, v);
                         }
                         let c = self.nom("raw");
-                        self.definir(x, c, y, CACHEE);
+                        self.definir(x, c, y, CACHEE | LECTURE | FIXE);
+                        // L'objet du gabarit et ses textes bruts sont gelés.
+                        for t in [x, y] {
+                            let h = self.t.l(t, 0);
+                            self.t.e(t, 0, h | INEXT | FIGE);
+                        }
                         x
                     }
                     Constante::Reel(b) => self.t.nombre(f64::from_bits(*b)),
@@ -3189,6 +3197,27 @@ impl Vm {
                     }
                     s!(a, VRAI);
                 }
+                Op::CleDe => {
+                    decoder!(a, bb, c);
+                    let (x, o) = (g!(bb), g!(c));
+                    let x = if self.t.est_objet(x) && !matches!(o, INDEF | NUL) { ou!(self.cle(x)) } else { x };
+                    s!(a, x);
+                }
+                Op::VerifIterateur => {
+                    decoder!(a, bb, c);
+                    if !self.t.est_objet(g!(a)) {
+                        self.erreur("TypeError: Iterator result is not an object");
+                        leve!();
+                    }
+                }
+                Op::DelegueRetour => {
+                    decoder!(a, bb, c);
+                    if g!(bb) == self.rac[rac::SENT] {
+                        self.rac[rac::SENT_V] = g!(a);
+                        self.rac[rac::LEVE] = g!(bb);
+                        leve!();
+                    }
+                }
                 Op::NouveauPrive => {
                     decoder!(a, bb, c);
                     let d = self.t.l(cs, 2 + (i >> 32) as usize);
@@ -3748,7 +3777,7 @@ impl Vm {
                 Op::Deleguer => {
                     decoder!(a, bb, c);
                     let (v, o, n) = (g!(a), g!(bb), g!(bb + 1));
-                    let r = if c == 0 { objets::delegue(self, o, n, v) } else { objets::delegue_erreur(self, o, n, v) };
+                    let r = if c == 0 { objets::delegue(self, o, n, v) } else { objets::delegue_erreur(self, o, n, v, c == 2) };
                     if est_ent(n) && self.t.est(o, k::TAB) { s!(bb + 1, ent(val_ent(n) + 1)) }
                     s!(a, ou!(r));
                 }

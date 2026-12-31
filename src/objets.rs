@@ -800,7 +800,7 @@ pub fn delegue(m: &mut Vm, o: V, n: V, v: V) -> Res {
     })
 }
 /// `e` : exception reçue pendant `yield*`, ou retour forcé.
-pub fn delegue_erreur(m: &mut Vm, o: V, n: V, e: V) -> Res {
+pub fn delegue_erreur(m: &mut Vm, o: V, n: V, e: V, asynchrone: bool) -> Res {
     let retour = e == m.rac[rac::SENT];
     let relancer = |m: &mut Vm| {
         m.rac[rac::LEVE] = e;
@@ -822,6 +822,10 @@ pub fn delegue_erreur(m: &mut Vm, o: V, n: V, e: V) -> Res {
         return Err(m.erreur("TypeError: The iterator does not provide a 'throw' method"));
     }
     let r = m.appeler(f, o, &[if retour { v } else { e }])?;
+    // Asynchrone : `r` est attendu puis examiné par le code appelant.
+    if asynchrone {
+        return Ok(r);
+    }
     if !m.t.est_objet(r) {
         return Err(m.erreur("TypeError: Iterator result is not an object"));
     }
