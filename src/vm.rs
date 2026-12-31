@@ -136,6 +136,33 @@ pub mod rac {
     pub const N: usize = 158;
 }
 
+/// Source d'un script, en clair ou comprimée.
+struct Texte {
+    clair: std::cell::OnceCell<Box<str>>,
+    serre: Box<[u8]>,
+}
+impl Texte {
+    fn lire(&self) -> &str {
+        self.clair.get_or_init(|| {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut flate2::read::DeflateDecoder::new(&self.serre[..]), &mut s);
+            s.into()
+        })
+    }
+    fn serrer(&mut self) {
+        let Some(c) = self.clair.get().filter(|c| c.len() >= 4096) else { return };
+        if self.serre.is_empty() {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            if std::io::Write::write_all(&mut z, c.as_bytes()).is_err() {
+                return;
+            }
+            let Ok(o) = z.finish() else { return };
+            self.serre = o.into_boxed_slice();
+        }
+        self.clair = Default::default();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Cadre {
     code: R,
@@ -215,7 +242,7 @@ pub struct Vm {
     /// bibliothèques internes, dont les fonctions s'affichent `[native code]`.
     pub garder_textes: bool,
     /// Textes gardés, avec leur position de départ (croissante).
-    textes: Vec<(u32, Box<str>)>,
+    textes: Vec<(u32, Texte)>,
     pub non_geres: Vec<String>,
     pub debut: std::time::Instant,
     /// Appels JavaScript lancés depuis Rust en cours : le ramassage attend leur fin.
@@ -2149,10 +2176,7 @@ impl Vm {
         let mut codes: Vec<R> = vec![0; p.fonctions.len()];
         // Les fonctions internes ont un numéro plus grand : installer à rebours.
         for (i, f) in p.fonctions.iter().enumerate().rev() {
-            // SAFETY : des mots de 64 bits vus comme des octets (machine petit-boutiste).
-            let o = unsafe { std::slice::from_raw_parts(f.ins.as_ptr().cast::<u8>(), f.ins.len() * 8) };
-            // Aligné sur 8 octets : l'en-tête d'un BRUT en fait 8.
-            let ins = self.t.brut(o);
+            let ins = self.t.brut(&serrer(&f.ins));
             let cs = self.t.vals(f.consts.len() as u32, 0);
             for (j, c) in f.consts.iter().enumerate() {
                 let v = match c {
@@ -2181,22 +2205,43 @@ impl Vm {
                 };
                 self.t.ev(cs, 2 + j, v);
             }
-            let ca = self.t.vals((f.caches.len() * CACHE) as u32, 0);
+            let ca = self.t.vals(f.caches.len() as u32, 0);
             for (j, n) in f.caches.iter().enumerate() {
-                self.t.ev(ca, 2 + j * CACHE, noms[*n as usize]);
-                self.t.e(ca, 2 + j * CACHE + 2, ent(0));
-                self.t.e(ca, 2 + j * CACHE + 5, ent(0));
-                self.t.e(ca, 2 + j * CACHE + 7, ent(0));
+                self.t.ev(ca, 2 + j, noms[*n as usize]);
             }
             let nom = self.nom(&f.nom);
             let r = self.t.neuf(k::CODE, 11);
             let regs = f.registres as i32 | (f.params as i32) << 16 | (f.longueur.min(63) as i32) << 24;
-            for (j, v) in [ins, cs, ca, ent(regs), ent((f.drapeaux | self.courant << royaume::DECALAGE) as i32), nom, 0, ent(4), ent(f.source.0 as i32), ent(f.source.1 as i32)].into_iter().enumerate() {
+            for (j, v) in [ins, cs, ca, ent(regs), ent((f.drapeaux | F_DORT | self.courant << royaume::DECALAGE) as i32), nom, 0, ent(4), ent(f.source.0 as i32), ent(f.source.1 as i32)].into_iter().enumerate() {
                 self.t.e(r, 1 + j, v);
             }
             codes[i] = r;
         }
         self.fermeture(codes[0], 0, INDEF, 0)
+    }
+    /// Premier appel d'une fonction : ses instructions reprennent leur forme exécutable et ses caches
+    /// leur taille. Rien ne se ramasse ici (seulement aux points sûrs) : les références restent bonnes.
+    #[cold]
+    #[inline(never)]
+    fn eveiller(&mut self, code: R) {
+        let ins = desserrer(&self.t.octets(self.t.l(code, 1)));
+        // SAFETY : des mots de 64 bits vus comme des octets (machine petit-boutiste).
+        let o = unsafe { std::slice::from_raw_parts(ins.as_ptr().cast::<u8>(), ins.len() * 8) };
+        // Aligné sur 8 octets : l'en-tête d'un BRUT en fait 8.
+        let ins = self.t.brut(o);
+        self.t.ev(code, 1, ins);
+        let noms = self.t.l(code, 3);
+        let n = self.t.l(noms, 1) as usize;
+        let ca = self.t.vals((n * CACHE) as u32, 0);
+        for j in 0..n {
+            self.t.ev(ca, 2 + j * CACHE, self.t.l(noms, 2 + j));
+            self.t.e(ca, 2 + j * CACHE + 2, ent(0));
+            self.t.e(ca, 2 + j * CACHE + 5, ent(0));
+            self.t.e(ca, 2 + j * CACHE + 7, ent(0));
+        }
+        self.t.ev(code, 3, ca);
+        let dr = val_ent(self.t.l(code, 5)) as u32;
+        self.t.e(code, 5, ent((dr & !F_DORT) as i32));
     }
     #[inline(always)]
     fn fermeture(&mut self, code: R, ctx: V, ceci: V, origine: V) -> R {
@@ -2221,7 +2266,7 @@ impl Vm {
         let d = self.sources;
         self.sources += src.len() as u32;
         if self.garder_textes {
-            self.textes.push((d, src.into()));
+            self.textes.push((d, Texte { clair: std::cell::OnceCell::from(Box::from(src)), serre: Box::default() }));
         }
         d
     }
@@ -2229,7 +2274,11 @@ impl Vm {
     pub fn texte_source(&self, debut: u32, fin: u32) -> Option<&str> {
         let i = self.textes.partition_point(|t| t.0 <= debut).checked_sub(1)?;
         let (d, t) = &self.textes[i];
-        t.get((debut - d) as usize..(fin - d) as usize)
+        t.lire().get((debut - d) as usize..(fin - d) as usize)
+    }
+    /// Au repos : la source des scripts ne sert plus qu'à `toString`, elle attend comprimée.
+    pub fn serrer_textes(&mut self) {
+        self.textes.iter_mut().for_each(|t| t.1.serrer());
     }
     /// Exécute un texte pendant qu'une fonction native tourne (`eval`, `Function`).
     pub fn evaluer(&mut self, src: &str) -> Res {
@@ -2428,6 +2477,9 @@ impl Vm {
         let rp = val_ent(self.t.l(code, 4)) as u32;
         let (regs, params) = (rp & 0xffff, rp >> 16 & 0xff);
         let dr = val_ent(self.t.l(code, 5)) as u32;
+        if dr & F_DORT != 0 {
+            self.eveiller(code);
+        }
         let base = bas + 1;
         if nt | dr & (F_FLECHE | F_LAXE | F_CLASSE) != 0 {
             self.preparer_ceci(f, code, base, dr, nt)?;

@@ -552,6 +552,8 @@ ops! {$ m pc r b e i a bb c;
         let (regs, params) = ((rp & 0xffff) as usize, (rp >> 16 & 0xff) as usize);
         let q = r.add(bb + 1);
         if NU { *q = INDEF }
+        // Premier appel : le chemin lent l'éveille.
+        if dr & F_DORT != 0 { lent!() }
         if dr & (F_FLECHE | F_LAXE | F_CLASSE) != 0 {
             if dr & F_FLECHE != 0 {
                 *q = l(b, f, 5)

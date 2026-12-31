@@ -252,6 +252,54 @@ pub const F_GEN: u32 = 128;
 pub const F_ASYNC: u32 = 256;
 /// Méthode : ne se construit pas.
 pub const F_METHODE: u32 = 512;
+/// Jamais appelée : instructions serrées, et de ses caches seuls les noms. Voir `Vm::eveiller`.
+pub const F_DORT: u32 = 1024;
+
+/// Forme compacte d'instructions, pour les fonctions qui dorment (la plupart de celles d'une page) :
+/// code, largeurs des trois opérandes (nul, un octet, deux, 0xffff), puis leurs octets.
+pub fn serrer(ins: &[u64]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(ins.len() * 5);
+    for &i in ins {
+        debug_assert!(i & 0xffff < 256);
+        let t = o.len();
+        o.extend([i as u8, 0]);
+        for n in 0..3 {
+            let x = (i >> (16 * (n + 1))) as u16;
+            let l = match x {
+                0 => 0,
+                0xffff => 3,
+                1..=0xff => {
+                    o.push(x as u8);
+                    1
+                }
+                _ => {
+                    o.extend(x.to_le_bytes());
+                    2
+                }
+            };
+            o[t + 1] |= l << (2 * n);
+        }
+    }
+    o
+}
+pub fn desserrer(b: &[u8]) -> Vec<u64> {
+    let mut o = Vec::with_capacity(b.len() / 3);
+    let mut b = b.iter().copied();
+    while let (Some(op), Some(t)) = (b.next(), b.next()) {
+        let mut i = op as u64;
+        for n in 0..3 {
+            let x = match t >> (2 * n) & 3 {
+                0 => 0,
+                1 => b.next().unwrap_or(0) as u16,
+                2 => u16::from_le_bytes([b.next().unwrap_or(0), b.next().unwrap_or(0)]),
+                _ => 0xffff,
+            };
+            i |= (x as u64) << (16 * (n + 1));
+        }
+        o.push(i);
+    }
+    o
+}
 
 /// Fonction compilée, avant installation dans le tas.
 pub struct Fonction {

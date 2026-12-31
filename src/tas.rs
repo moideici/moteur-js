@@ -350,6 +350,14 @@ impl Tas {
         self.haut = JEUNE;
         self.limite = JEUNE + self.jeune;
     }
+    /// Au repos : les pages de la jeune génération, vide après un ramassage, sont rendues. Elles reviennent
+    /// au premier objet créé.
+    pub fn rendre_jeune(&mut self) {
+        if self.haut == JEUNE {
+            // SAFETY : zone jeune, sans rien de vivant.
+            unsafe { madvise(self.p(JEUNE).cast(), 2 * TAILLE_JEUNE as usize, 4) };
+        }
+    }
     /// Octets de l'ancienne génération.
     pub fn occupe(&self) -> u32 {
         self.vieux_haut - self.vieux
@@ -616,6 +624,11 @@ impl Tas {
             self.e(r, 2 + i, v);
         }
         r
+    }
+    /// Copie des octets d'une cellule `BRUT`.
+    pub fn octets(&self, r: R) -> Vec<u8> {
+        // SAFETY : la cellule tient ces octets après son en-tête de 8.
+        unsafe { std::slice::from_raw_parts(self.p(r).add(2).cast(), self.l(r, 1) as usize) }.to_vec()
     }
     pub fn brut(&mut self, b: &[u8]) -> R {
         let r = self.neuf(k::BRUT, 2 + b.len().div_ceil(4));

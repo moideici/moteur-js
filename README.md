@@ -22,9 +22,17 @@ moteur-js --torture a.js                      ramasse-miettes à presque chaque 
 - **Ramassage** : jeune génération de 1 Mio copiée vers l'ancienne, elle-même recopiée. Il n'a lieu qu'aux points sûrs (appel, fin de tour de boucle) :
   le code natif n'a rien à protéger.
 
+## En option, ou seulement à la demande
+- **Appels terminaux** : éteints par défaut. La directive `"use tail calls"` en tête d'un script ou d'une fonction les demande
+  (code strict seulement) ; `--appels-terminaux` les allume partout. Éteints, le code produit est le même qu'avant.
+- **Mémoire partagée** (`partage.rs`) : un `SharedArrayBuffer` reste dans le tas tant qu'un seul fil le voit. Confié à un autre fil,
+  ses octets passent dans un bloc à part, où `Atomics` devient atomique et où `wait`/`notify` endorment et réveillent les fils.
+- **Fonctions endormies** : une fonction jamais appelée garde ses instructions sous forme serrée jusqu'à son premier appel ;
+  les grandes sources sont comprimées au repos.
+
 ## Ce qui manque
-`Intl`, WebAssembly, `SharedArrayBuffer`, `Atomics`, `Temporal`, les modules ; `super()` dans une fléchée.
-test262 (langage et bibliothèque, toute la suite hors ces sujets) : 34944/38376, soit 91,1 %.
+WebAssembly. `Intl`, `Temporal`, `BigInt` et les modules sont là.
+test262 (tout, sans exclusion) : 53323/53992, soit 98,76 %.
 Une construction absente lève `non géré` ; l'hôte peut alors relancer la page avec un autre moteur.
 
 ## Sécurité
