@@ -7,6 +7,7 @@
   // Symboles bien connus que le moteur ne crée pas lui-même.
   const bienConnus = ['match', 'matchAll', 'replace', 'search', 'split', 'species', 'isConcatSpreadable', 'unscopables', 'dispose', 'asyncDispose'];
   for (let i = 0; i < bienConnus.length; i++) if (!Symbol[bienConnus[i]]) Object.defineProperty(Symbol, bienConnus[i], { value: N.sym('Symbol.' + bienConnus[i]) });
+  N.racine('unscopables', Symbol.unscopables);
   const marque = (o, n) => Object.defineProperty(o, T, { value: n, configurable: true });
   const fonction = (f) => { if (typeof f !== 'function') throw new TypeError(`${String(f)} is not a function`); return f; };
   const objet = (o) => { if (o === null || typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${String(o)} is not an object`); return o; };
@@ -31,8 +32,6 @@
   const unBig = BigInt.prototype.valueOf;
   mettre(BigInt.prototype, { toLocaleString() { return String(unBig.call(this)).replace(/\B(?=(\d{3})+$)/g, ' '); } });
   marque(Map.prototype, 'Map'); marque(Set.prototype, 'Set'); marque(Math, 'Math'); marque(JSON, 'JSON'); marque(Reflect, 'Reflect'); marque(Symbol.prototype, 'Symbol');
-  const tous = String.prototype.matchAll;
-  mettre(String.prototype, { matchAll(r) { return iterateur(pReg, 0, tous.call(this, r)); } });
 
   // ---- aides d'itérateurs ----
   const appliquer = Reflect.apply, creerPropriete = Reflect.defineProperty, estConstructeur = N.estConstructeur;
@@ -743,9 +742,25 @@
   constantes(Number, { MAX_SAFE_INTEGER: E, MIN_SAFE_INTEGER: -E, MAX_VALUE: 1.7976931348623157e308, MIN_VALUE: 5e-324, EPSILON: 2.220446049250313e-16, POSITIVE_INFINITY: Infinity, NEGATIVE_INFINITY: -Infinity, NaN });
   constantes(Math, { PI: 3.141592653589793, E: 2.718281828459045, LN2: 0.6931471805599453, LN10: 2.302585092994046, LOG2E: 1.4426950408889634, LOG10E: 0.4342944819032518, SQRT2: 1.4142135623730951, SQRT1_2: 0.7071067811865476 });
   mettre(String, { raw(t, ...l) { const s = t.raw; let r = ''; for (let i = 0; i < s.length; i++) r += s[i] + (i < s.length - 1 && i < l.length ? l[i] : ''); return r; } });
-  mettre(String.prototype, { toWellFormed() { return String(this).replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'); }, isWellFormed() { return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(this); }, anchor(n) { return `<a name="${n}">${this}</a>`; }, link(h) { return `<a href="${h}">${this}</a>`; } });
-  for (const [n, d] of [['global', 'g'], ['ignoreCase', 'i'], ['multiline', 'm'], ['dotAll', 's'], ['unicode', 'u'], ['sticky', 'y'], ['hasIndices', 'd'], ['unicodeSets', 'v']]) accesseur(RegExp.prototype, n, function () { return this === RegExp.prototype ? undefined : this.flags.includes(d); });
-  mettre(RegExp.prototype, { compile() { return this; }, [Symbol.replace](s, r) { return String(s).replace(this, r); }, [Symbol.match](s) { return String(s).match(this); }, [Symbol.matchAll](s) { return String(s).matchAll(this); }, [Symbol.search](s) { return String(s).search(this); }, [Symbol.split](s, n) { return String(s).split(this, n); } });
+  mettre(String.prototype, { toWellFormed() { return String(this).replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'); }, isWellFormed() { return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(this); } });
+  // Annexe B : les balises d'autrefois.
+  {
+    const html = (ceci, nom, balise, attribut, valeur) => {
+      if (ceci === undefined || ceci === null) throw new TypeError(`String.prototype.${nom} called on null or undefined`);
+      let r = '<' + balise;
+      const s = `${ceci}`;
+      if (attribut !== '') r += ' ' + attribut + '="' + `${valeur}`.replace(/"/g, '&quot;') + '"';
+      return r + '>' + s + '</' + balise + '>';
+    };
+    mettre(String.prototype, {
+      anchor(n) { return html(this, 'anchor', 'a', 'name', n); }, big() { return html(this, 'big', 'big', ''); }, blink() { return html(this, 'blink', 'blink', ''); },
+      bold() { return html(this, 'bold', 'b', ''); }, fixed() { return html(this, 'fixed', 'tt', ''); }, fontcolor(c) { return html(this, 'fontcolor', 'font', 'color', c); },
+      fontsize(n) { return html(this, 'fontsize', 'font', 'size', n); }, italics() { return html(this, 'italics', 'i', ''); }, link(u) { return html(this, 'link', 'a', 'href', u); },
+      small() { return html(this, 'small', 'small', ''); }, strike() { return html(this, 'strike', 'strike', ''); }, sub() { return html(this, 'sub', 'sub', ''); },
+      sup() { return html(this, 'sup', 'sup', ''); },
+    });
+    mettre(String.prototype, { trimLeft: String.prototype.trimStart, trimRight: String.prototype.trimEnd });
+  }
 
   // ---- dates ----
   const PD = Date.prototype;
@@ -756,11 +771,21 @@
   const temps = function () { return N.date(this, -1, true); };
   mettre(PD, {
     getTime: temps, valueOf: temps, setTime(t) { return N.dateMettre(this, -1, true, [t]); }, getTimezoneOffset() { return N.date(this, 8, true); }, getYear() { return this.getFullYear() - 1900; },
+    setYear(annee) {
+      const t = N.date(this, -1, true);
+      let y = +annee;
+      if (y !== y) return N.dateMettre(this, -1, true, [NaN]);
+      y = Math.trunc(y) || 0;
+      if (y >= 0 && y <= 99) y += 1900;
+      if (t !== t) return this.setTime(new Date(y, 0, 1).getTime());
+      return this.setFullYear(y);
+    },
     toString() { return N.dateTexte(this, 0); }, toDateString() { return N.dateTexte(this, 1); }, toTimeString() { return N.dateTexte(this, 2); }, toISOString() { return N.dateTexte(this, 3); },
-    toUTCString() { return N.dateTexte(this, 4); }, toGMTString() { return N.dateTexte(this, 4); }, toJSON() { return isNaN(this) ? null : this.toISOString(); },
+    toUTCString() { return N.dateTexte(this, 4); }, toJSON() { return isNaN(this) ? null : this.toISOString(); },
     toLocaleString() { return N.dateTexte(this, 5); }, toLocaleDateString() { return N.dateTexte(this, 6); }, toLocaleTimeString() { return N.dateTexte(this, 7); },
     [Symbol.toPrimitive](p) { const l = p === 'number' ? ['valueOf', 'toString'] : ['toString', 'valueOf']; for (const n of l) { const v = this[n](); if (v === null || typeof v !== 'object') return v; } throw new TypeError('Cannot convert object to primitive value'); },
   });
+  mettre(PD, { toGMTString: PD.toUTCString });
 
   for (const C of [Map, Set]) Object.defineProperty(C, Symbol.species, { __proto__: null, get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, enumerable: false, configurable: true });
   // ---- tables faibles ----
@@ -852,6 +877,232 @@
 
   // ---- ensembles ----
   for (const C of [Map, Set]) N.nommer(Object.getOwnPropertyDescriptor(C.prototype, 'size').get, 'get size');
+  // ---- expressions régulières (les méthodes de `String` font ce travail elles-mêmes tant que rien n'est changé) ----
+  {
+    const { regexDrapeaux, regexIntacte, estConstructeur } = N;
+    const RP = RegExp.prototype, execR = RP.exec, RE = RegExp;
+    const { match: natifMatch, replace: natifReplace, search: natifSearch, split: natifSplit } = String.prototype;
+    const { apply, getPrototypeOf } = Reflect, FCC = String.fromCharCode, TE = TypeError;
+    for (const [n, d] of [['global', 'g'], ['ignoreCase', 'i'], ['multiline', 'm'], ['dotAll', 's'], ['unicode', 'u'], ['sticky', 'y'], ['hasIndices', 'd'], ['unicodeSets', 'v']]) {
+      accesseur(RP, n, function () {
+        const f = regexDrapeaux(this);
+        if (f !== undefined) return f.includes(d);
+        if (this === RP) return undefined;
+        throw new TE(`RegExp.prototype.${n} getter called on non-RegExp object`);
+      });
+      N.nommer(Object.getOwnPropertyDescriptor(RP, n).get, 'get ' + n);
+    }
+    for (const n of ['source', 'flags']) N.nommer(Object.getOwnPropertyDescriptor(RP, n).get, 'get ' + n);
+    const executer = (r, s) => {
+      const e = r.exec;
+      if (typeof e !== 'function') return apply(execR, r, [s]);
+      const x = apply(e, r, [s]);
+      if (x !== null && typeof x !== 'object' && typeof x !== 'function') throw new TE('RegExp exec method returned something other than an Object or null');
+      return x;
+    };
+    // `AdvanceStringIndex`.
+    const avance = (s, i, u) => {
+      if (u && i + 1 < s.length) { const c = s.charCodeAt(i); if (c >= 0xd800 && c < 0xdc00) { const d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) return i + 2; } }
+      return i + 1;
+    };
+    const versLongueur = (v) => { const n = Math.trunc(+v); return n > 0 ? Math.min(n, 9007199254740991) : 0; };
+    const vide = (r, s, m, plein) => { if (`${m[0]}` === '') r.lastIndex = avance(s, versLongueur(r.lastIndex), plein); };
+    const espece = (o) => {
+      const c = o.constructor;
+      if (c === undefined) return RE;
+      objet(c);
+      const s = c[Symbol.species];
+      if (s === undefined || s === null) return RE;
+      if (!estConstructeur(s)) throw new TE('object.constructor[Symbol.species] is not a constructor');
+      return s;
+    };
+    // `GetSubstitution`.
+    const substitution = (trouve, s, pos, captures, noms, modele) => {
+      let r = '';
+      const n = captures.length, l = modele.length;
+      for (let i = 0; i < l;) {
+        const c = modele[i];
+        if (c !== '$' || i + 1 >= l) { r += c; i++; continue; }
+        const d = modele[i + 1];
+        if (d === '$') { r += '$'; i += 2; }
+        else if (d === '&') { r += trouve; i += 2; }
+        else if (d === '`') { r += s.slice(0, pos); i += 2; }
+        else if (d === "'") { r += s.slice(Math.min(pos + trouve.length, s.length)); i += 2; }
+        else if (d >= '0' && d <= '9') {
+          let k = 1, x = +d;
+          const e = modele[i + 2];
+          if (e !== undefined && e >= '0' && e <= '9') { const y = x * 10 + +e; if (y > 0 && y <= n) { x = y; k = 2; } }
+          if (x >= 1 && x <= n) { const g = captures[x - 1]; if (g !== undefined) r += g; }
+          else r += modele.slice(i, i + 1 + k);
+          i += 1 + k;
+        } else if (d === '<') {
+          const f = modele.indexOf('>', i + 2);
+          if (f < 0 || noms === undefined) { r += '$<'; i += 2; continue; }
+          const g = noms[modele.slice(i + 2, f)];
+          if (g !== undefined) r += `${g}`;
+          i = f + 1;
+        } else { r += c; i++; }
+      }
+      return r;
+    };
+    mettre(RP, {
+      compile(source, drapeaux) {
+        if (regexDrapeaux(this) === undefined || getPrototypeOf(this) !== RP) throw new TE('RegExp.prototype.compile called on incompatible receiver');
+        if (regexDrapeaux(source) !== undefined && drapeaux !== undefined) throw new TE('Cannot supply flags when constructing one RegExp from another');
+        N.regexRefaire(this, source, drapeaux);
+        this.lastIndex = 0;
+        return this;
+      },
+      [Symbol.match](chaine) {
+        const rx = objet(this), s = `${chaine}`;
+        if (regexIntacte(rx)) return apply(natifMatch, s, [rx]);
+        const f = `${rx.flags}`;
+        if (!f.includes('g')) return executer(rx, s);
+        const plein = f.includes('u') || f.includes('v');
+        rx.lastIndex = 0;
+        const l = [];
+        for (;;) {
+          const m = executer(rx, s);
+          if (m === null) return l.length === 0 ? null : l;
+          const t = `${m[0]}`;
+          l.push(t);
+          if (t === '') rx.lastIndex = avance(s, versLongueur(rx.lastIndex), plein);
+        }
+      },
+      [Symbol.replace](chaine, remplacement) {
+        const rx = objet(this), s = `${chaine}`, fonction = typeof remplacement === 'function';
+        if (regexIntacte(rx)) return apply(natifReplace, s, [rx, remplacement]);
+        if (!fonction) remplacement = `${remplacement}`;
+        const f = `${rx.flags}`, global = f.includes('g'), plein = f.includes('u') || f.includes('v');
+        if (global) rx.lastIndex = 0;
+        const trouves = [];
+        for (;;) {
+          const m = executer(rx, s);
+          if (m === null) break;
+          trouves.push(m);
+          if (!global) break;
+          vide(rx, s, m, plein);
+        }
+        let r = '', suite = 0;
+        for (const m of trouves) {
+          const nb = Math.max(versLongueur(m.length) - 1, 0), trouve = `${m[0]}`;
+          const pos = Math.max(Math.min(Math.trunc(+m.index) || 0, s.length), 0), captures = [];
+          for (let i = 1; i <= nb; i++) { const c = m[i]; captures.push(c === undefined ? c : `${c}`); }
+          let noms = m.groups, t;
+          if (fonction) {
+            const a = [trouve, ...captures, pos, s];
+            if (noms !== undefined) a.push(noms);
+            t = `${apply(remplacement, undefined, a)}`;
+          } else {
+            if (noms !== undefined) { if (noms === null) throw new TE('Cannot convert null to object'); noms = Object(noms); }
+            t = substitution(trouve, s, pos, captures, noms, remplacement);
+          }
+          if (pos >= suite) { r += s.slice(suite, pos) + t; suite = pos + trouve.length; }
+        }
+        return suite >= s.length ? r : r + s.slice(suite);
+      },
+      [Symbol.search](chaine) {
+        const rx = objet(this), s = `${chaine}`;
+        if (regexIntacte(rx)) return apply(natifSearch, s, [rx]);
+        const avant = rx.lastIndex;
+        if (!Object.is(avant, 0)) rx.lastIndex = 0;
+        const m = executer(rx, s);
+        if (!Object.is(rx.lastIndex, avant)) rx.lastIndex = avant;
+        return m === null ? -1 : m.index;
+      },
+      [Symbol.split](chaine, limite) {
+        const rx = objet(this), s = `${chaine}`;
+        if (regexIntacte(rx) && RE[Symbol.species] === RE) return apply(natifSplit, s, [rx, limite]);
+        const C = espece(rx), f = `${rx.flags}`, plein = f.includes('u') || f.includes('v');
+        const coupeur = new C(rx, f.includes('y') ? f : f + 'y');
+        const l = [], max = limite === undefined ? 4294967295 : limite >>> 0, n = s.length;
+        if (max === 0) return l;
+        if (n === 0) { if (executer(coupeur, s) === null) l.push(s); return l; }
+        let p = 0, q = 0;
+        while (q < n) {
+          coupeur.lastIndex = q;
+          const m = executer(coupeur, s);
+          if (m === null) { q = avance(s, q, plein); continue; }
+          const e = Math.min(versLongueur(coupeur.lastIndex), n);
+          if (e === p) { q = avance(s, q, plein); continue; }
+          l.push(s.slice(p, q));
+          if (l.length === max) return l;
+          p = e;
+          const nb = Math.max(versLongueur(m.length) - 1, 0);
+          for (let i = 1; i <= nb; i++) { l.push(m[i]); if (l.length === max) return l; }
+          q = p;
+        }
+        l.push(s.slice(p));
+        return l;
+      },
+      [Symbol.matchAll](chaine) {
+        const rx = objet(this), s = `${chaine}`, C = espece(rx), f = `${rx.flags}`;
+        const copie = new C(rx, f);
+        copie.lastIndex = versLongueur(rx.lastIndex);
+        const it = Object.create(pReg);
+        etats.set(it, { r: copie, s, global: f.includes('g'), plein: f.includes('u') || f.includes('v'), fini: false });
+        return it;
+      },
+    });
+    const etats = new WeakMap(), { get } = WeakMap.prototype;
+    Object.defineProperty(pReg, 'next', { value: { next() {
+      const e = apply(get, etats, [this]);
+      if (e === undefined) throw new TE('%RegExpStringIterator%.prototype.next called on incompatible receiver');
+      if (e.fini) return { value: undefined, done: true };
+      const m = executer(e.r, e.s);
+      if (m === null) { e.fini = true; return { value: undefined, done: true }; }
+      if (e.global) vide(e.r, e.s, m, e.plein); else e.fini = true;
+      return { value: m, done: false };
+    } }.next, writable: true, configurable: true });
+    mettre(String.prototype, { matchAll(regexp) {
+      if (this === undefined || this === null) throw new TE('String.prototype.matchAll called on null or undefined');
+      if (regexp !== undefined && regexp !== null && (typeof regexp === 'object' || typeof regexp === 'function')) {
+        const m = regexp[Symbol.match];
+        if (m !== undefined ? m : regexDrapeaux(regexp) !== undefined) {
+          const f = regexp.flags;
+          if (f === undefined || f === null || !`${f}`.includes('g')) throw new TE('String.prototype.matchAll called with a non-global RegExp argument');
+        }
+        const a = regexp[Symbol.matchAll];
+        if (a !== undefined && a !== null) return apply(a, regexp, [this]);
+      }
+      const s = `${this}`, rx = new RE(regexp, 'g');
+      return rx[Symbol.matchAll](s);
+    } });
+    const hex = (c, n) => c.toString(16).padStart(n, '0');
+    // Annexe B : ce que la dernière recherche réussie a laissé (`RegExp.$1`…).
+    {
+      const garde = function () { if (this !== RE) throw new TE('RegExp legacy static accessor called on incompatible receiver'); };
+      const poser = (nom, alias, k) => {
+        const g = function () { apply(garde, this, []); return N.regexDerniere(k); };
+        const p = k === -5 ? function (v) { apply(garde, this, []); N.regexEntree(`${v}`); } : undefined;
+        N.nommer(g, 'get ' + nom);
+        if (p !== undefined) N.nommer(p, 'set ' + nom);
+        Object.defineProperty(RE, nom, { get: g, set: p, configurable: true });
+        if (alias !== '') Object.defineProperty(RE, alias, { get: g, set: p, configurable: true });
+      };
+      poser('input', '$_', -5);
+      poser('lastMatch', '$&', 0);
+      poser('lastParen', '$+', -2);
+      poser('leftContext', '$`', -3);
+      poser('rightContext', "$'", -4);
+      for (let i = 1; i <= 9; i++) poser('$' + i, '', i);
+    }
+    mettre(RE, { escape(s) {
+      if (typeof s !== 'string') throw new TE('RegExp.escape requires a string');
+      let r = '';
+      for (let i = 0; i < s.length; i++) {
+        const x = s[i], c = s.charCodeAt(i);
+        if (r === '' && /[0-9A-Za-z]/.test(x)) r += '\\x' + hex(c, 2);
+        else if ('^$\\.*+?()[]{}|/'.includes(x)) r += '\\' + x;
+        else if (c >= 9 && c <= 13) r += '\\' + 'tnvfr'[c - 9];
+        else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) < 0xe000) r += x + s[++i];
+        else if (",-=<>#&!%:;@~'`\"".includes(x) || /\s/.test(x) || c >= 0xd800 && c < 0xe000) r += c <= 0xff ? '\\x' + hex(c, 2) : '\\u' + hex(c, 4);
+        else r += x;
+      }
+      return r;
+    } });
+    N.regexFiger();
+  }
   const tailleEnsemble = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
   const Ensemble = Set, ajouterE = Set.prototype.add, aE = Set.prototype.has, oterE = Set.prototype.delete, valeursE = Set.prototype.values, suiteE = pSet.next;
   const taillDe = (o) => appliquer(tailleEnsemble, o, []);

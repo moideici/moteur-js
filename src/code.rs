@@ -152,6 +152,8 @@ pub enum Op {
     AsyncDebut,
     /// a ← liaison c de la table de liens b.
     LireImport,
+    /// `Dans` pour un `with` : `Symbol.unscopables` compte.
+    DansAvec,
     /// a ← la fonction qui réalise `import()`.
     Importateur,
     /// a ← valeur reçue à la reprise, b : valeur cédée

@@ -105,7 +105,12 @@ pub mod rac {
     pub const MODULES: usize = 141;
     /// Hôte des modules donné par le programme qui héberge le moteur.
     pub const MODULES_HOTE: usize = 142;
-    pub const N: usize = 143;
+    /// Membres d'origine de `RegExp.prototype` (voir `texte::regex_figer`).
+    pub const REGEX_ORIGINE: usize = 143;
+    /// Texte de la dernière recherche réussie (`RegExp.input`).
+    pub const REGEX_SUJET: usize = 144;
+    pub const S_UNSCOPABLES: usize = 145;
+    pub const N: usize = 146;
 }
 
 #[derive(Clone, Copy)]
@@ -192,7 +197,8 @@ pub struct Vm {
     pub acces: (V, V, [V; 4], u32),
     /// (prototype, cases en ligne) → forme de départ ; vidé à chaque ramassage.
     racines: FxHashMap<(V, u32), R>,
-    pub regex: FxHashMap<(String, String), u32>,
+    pub regex: FxHashMap<(Vec<u16>, String), u32>,
+    pub prises: Vec<Option<(usize, usize)>>,
     pub regexes: Vec<std::rc::Rc<regress::Regex>>,
     /// Dernier texte converti en 16 bits pour une expression régulière.
     pub large: (R, u32, std::rc::Rc<Vec<u16>>),
@@ -286,7 +292,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -3057,6 +3063,21 @@ impl Vm {
                         leve!();
                     }
                     s!(a, VRAI);
+                }
+                Op::DansAvec => {
+                    decoder!(a, bb, c);
+                    let (x, o) = (g!(bb), g!(c));
+                    let x = ou!(self.cle(x));
+                    let mut la = ou!(objets::dans(self, o, x));
+                    // `Symbol.unscopables` peut cacher un nom au `with`.
+                    if la {
+                        let u = ou!(self.lire(o, self.rac[rac::S_UNSCOPABLES]));
+                        if self.t.est_objet(u) {
+                            let v = ou!(self.lire(u, x));
+                            la = !self.vrai(v);
+                        }
+                    }
+                    s!(a, bool_v(la));
                 }
                 Op::Dans => {
                     decoder!(a, bb, c);

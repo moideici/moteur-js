@@ -3,6 +3,7 @@
 pub mod tas;
 pub mod vues;
 pub mod code;
+mod annexe;
 pub mod compile;
 pub mod vm;
 pub mod dates;

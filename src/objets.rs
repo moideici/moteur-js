@@ -231,7 +231,9 @@ fn lire_desc(m: &mut Vm, d: V, avant: Option<(V, u32)>) -> Rs<(V, u32)> {
         return Ok((p, dr & !LECTURE | ACCES));
     }
     match (v, avant) {
-        (None, Some((p, x))) if x & ACCES != 0 => Ok((p, dr & !LECTURE | ACCES)),
+        (None, Some((p, x))) if x & ACCES != 0 && champ(m, d, "writable")?.is_none() => Ok((p, dr & !LECTURE | ACCES)),
+        // `writable` seul change un accesseur en donnée.
+        (None, Some((_, x))) if x & ACCES != 0 => Ok((INDEF, dr)),
         (v, _) => Ok((v.or(avant.map(|x| x.0)).unwrap_or(INDEF), dr)),
     }
 }
@@ -1291,6 +1293,7 @@ pub fn racine(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = a(m, b, n, 0);
     let i = match m.rust(s).as_str() {
         "tableau" => rac::ITER_TAB,
+        "unscopables" => rac::S_UNSCOPABLES,
         "map" => rac::ITER_MAP,
         "set" => rac::ITER_SET,
         "generiques" => rac::GENERIQUES,

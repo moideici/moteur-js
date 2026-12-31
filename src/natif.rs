@@ -1118,14 +1118,14 @@ pub static NATIFS: &[Natif] = &[
     n(PS, "substring", tx::substring), n(PS, "substr", tx::substr), n(PS, "trim", tx::trim), n(PS, "trimStart", tx::trim_start), n(PS, "trimEnd", tx::trim_end),
     n(PS, "startsWith", tx::starts_with), n(PS, "endsWith", tx::ends_with), n(PS, "includes", tx::includes), n(PS, "lastIndexOf", tx::last_index_of),
     n(PS, "repeat", tx::repeat), n(PS, "padStart", tx::pad_start), n(PS, "padEnd", tx::pad_end), n(PS, "concat", tx::concat), n(PS, "localeCompare", tx::locale_compare),
-    n(PS, "normalize", tx::normalize), n(PS, "replace", tx::replace), n(PS, "replaceAll", tx::replace_all), n(PS, "match", tx::match_), n(PS, "matchAll", tx::match_all),
+    n(PS, "normalize", tx::normalize), n(PS, "replace", tx::replace), n(PS, "replaceAll", tx::replace_all), n(PS, "match", tx::match_),
     n(PS, "search", tx::search), n(Dans("String"), "fromCharCode", tx::from_char_code), n(Dans("String"), "fromCodePoint", tx::from_code_point),
     n(PN, "toString", tx::num_texte), n(PN, "valueOf", tx::num_simple), n(PN, "toFixed", tx::to_fixed), n(PN, "toPrecision", tx::to_precision),
     n(PN, "toExponential", tx::to_exponential), n(PN, "toLocaleString", tx::num_locale),
     n(Proto(rac::P_BOOL), "toString", tx::bool_texte), n(Proto(rac::P_BOOL), "valueOf", tx::bool_simple), n(Proto(rac::P_SYM), "toString", tx::sym_texte),
     n(Proto(rac::P_SYM), "valueOf", tx::sym_simple), n(Proto(rac::P_SYM), "\0description", tx::sym_description), n(Proto(rac::P_ERR), "toString", tx::err_texte),
     n(Dans("Error"), "captureStackTrace", ob::pile_ici),
-    n(PR, "exec", tx::exec), n(PR, "test", tx::test), n(PR, "toString", tx::regex_texte), n(PR, "\0source", tx::regex_source), n(PR, "\0flags", tx::regex_flags),
+    n(PR, "exec", tx::exec), n(PR, "test", tx::test), n(PR, "toString", tx::regex_texte), n(PR, "\0source", tx::regex_source), n(PR, "\0flags", tx::regex_flags), n(IN, "regexDrapeaux", tx::regex_drapeaux), n(IN, "regexIntacte", tx::regex_intacte), n(IN, "regexFiger", tx::regex_figer), n(IN, "regexRefaire", tx::regex_refaire), n(IN, "regexDerniere", tx::regex_derniere), n(IN, "regexEntree", tx::regex_entree),
     n(MA, "floor", m_floor), n(MA, "ceil", m_ceil), n(MA, "round", m_round), n(MA, "trunc", m_trunc), n(MA, "abs", m_abs), n(MA, "sqrt", m_sqrt),
     n(MA, "max", m_max), n(MA, "min", m_min), n(MA, "sin", m_sin), n(MA, "cos", m_cos), n(MA, "tan", m_tan), n(MA, "asin", m_asin), n(MA, "acos", m_acos),
     n(MA, "atan", m_atan), n(MA, "sinh", m_sinh), n(MA, "cosh", m_cosh), n(MA, "tanh", m_tanh), n(MA, "asinh", m_asinh), n(MA, "acosh", m_acosh), n(MA, "atanh", m_atanh),
@@ -1166,6 +1166,9 @@ fn autre_royaume(_: &mut Vm, _: u32, _: u32, _: bool) -> Res {
 fn nommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (f, s) = (a(m, b, n, 0), a(m, b, n, 1));
     let c = m.rac[rac::A_NAME];
+    if !m.t.est(f, k::FON) {
+        return Ok(INDEF);
+    }
     m.poser_nom_longueur(f);
     let s = m.t.plat(s);
     m.redefinir(f, c, s, CACHEE | crate::vm::LECTURE);

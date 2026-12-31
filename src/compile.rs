@@ -166,6 +166,8 @@ struct Comp<'a, 'g> {
     /// Débuts des fonctions à compiler avec des sauts longs, et de celles qui viennent de le demander.
     longues: Vec<u32>,
     trop_longues: Vec<u32>,
+    /// Fonctions de bloc qui écrivent aussi une variable quand elles sont déclarées (annexe B).
+    annexe: FxHashMap<u32, SymbolId>,
     /// Adresse du module compilé, vide pour un script : celle que voit `import()`.
     adresse: String,
 }
@@ -245,8 +247,9 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
     if let Some(e) = sem.diagnostics.first() {
         return Err(format!("SyntaxError: {e}"));
     }
-    let sem = sem.semantic;
-    let sc = sem.scoping();
+    let mut sc = sem.semantic.into_scoping();
+    let annexe = crate::annexe::retablir(prog, &mut sc);
+    let sc = &sc;
     // Capturée : lue ou écrite depuis une autre fonction que celle qui la déclare.
     let fonction = |mut s: ScopeId| loop {
         if sc.scope_flags(s).is_function() {
@@ -290,7 +293,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -674,25 +677,26 @@ impl<'a> Comp<'a, '_> {
                 None => Lieu::Global(self.g.index(&i.name)),
             }),
         }
-        .map(|l| {
-            // Les `with` ouverts entre l'usage et la déclaration passent d'abord.
-            let mut o = vec![];
-            for &(ou, portee) in self.avec.iter().rev() {
-                let mut x = s.map(|s| self.sc.symbol_scope_id(s));
-                while x.is_some() && x != Some(portee) {
-                    x = self.sc.scope_parent_id(x.unwrap());
-                }
-                if x.is_some() {
-                    break;
-                }
-                o.push(ou);
+        .map(|l| self.avec_de(&i.name, s, l))
+    }
+    /// Les `with` ouverts entre l'usage et la déclaration passent d'abord.
+    fn avec_de(&mut self, nom: &str, s: Option<SymbolId>, l: Lieu) -> Lieu {
+        let mut o = vec![];
+        for &(ou, portee) in self.avec.iter().rev() {
+            let mut x = s.map(|s| self.sc.symbol_scope_id(s));
+            while x.is_some() && x != Some(portee) {
+                x = self.sc.scope_parent_id(x.unwrap());
             }
-            if o.is_empty() {
-                return l;
+            if x.is_some() {
+                break;
             }
-            self.avecs.push((i.name.to_string(), o, l));
-            Lieu::Avec(self.avecs.len() as u32 - 1)
-        })
+            o.push(ou);
+        }
+        if o.is_empty() {
+            return l;
+        }
+        self.avecs.push((nom.to_string(), o, l));
+        Lieu::Avec(self.avecs.len() as u32 - 1)
     }
     /// Cherche le nom dans les `with` : `trouve(self, objet, nom)` s'il y est, sinon `sinon`.
     fn par_avec(&mut self, n: u32, trouve: impl Fn(&mut Self, Rg, &Cle), sinon: impl FnOnce(&mut Self, Lieu)) {
@@ -703,7 +707,7 @@ impl<'a> Comp<'a, '_> {
             let o = self.reg();
             self.lire(x, Some(o));
             let k = self.texte(None, &nom);
-            self.emet(Op::Dans, k, k, o);
+            self.emet(Op::DansAvec, k, k, o);
             let j = self.emet(Op::SautF, k, 0, 0);
             trouve(self, o, &Cle::Nom(nom.clone()));
             fins.push(self.emet(Op::Saut, 0, 0, 0));
@@ -1303,7 +1307,16 @@ impl<'a> Comp<'a, '_> {
             }
         }
         match s {
-            Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_) | Statement::DebuggerStatement(_) => {}
+            Statement::FunctionDeclaration(f) => {
+                if let Some(&v) = self.annexe.get(&f.span.start) {
+                    let s = f.id.as_ref().and_then(|i| i.symbol_id.get()).ok_or("fonction sans nom")?;
+                    let l = self.lieux[&v];
+                    // Une clause d'`if` n'a pas de bloc : la fonction n'existe pas encore.
+                    let r = if s == v || !self.lieux.contains_key(&s) { self.fn_expr(f, f.id.as_ref().unwrap().name.as_str(), None)? } else { self.lire(self.lieux[&s], None) };
+                    self.ecrire(l, r);
+                }
+            }
+            Statement::EmptyStatement(_) | Statement::DebuggerStatement(_) => {}
             Statement::ExpressionStatement(e) => match self.h().valeur {
                 Some(r) => self.vers(&e.expression, r)?,
                 None => {
@@ -1691,6 +1704,13 @@ impl<'a> Comp<'a, '_> {
         for d in &v.declarations {
             let sauve = self.h().libre;
             match (&d.id, &d.init) {
+                // `var` dans un `with` : le nom peut désigner une propriété de l'objet.
+                (BindingPattern::BindingIdentifier(b), Some(e)) if v.kind.is_var() && !self.avec.is_empty() => {
+                    let s = b.symbol_id.get().unwrap();
+                    let l = self.avec_de(&b.name, Some(s), self.lieux[&s]);
+                    let r = self.nommer(e, &b.name, None)?;
+                    self.ecrire(l, r);
+                }
                 (BindingPattern::BindingIdentifier(b), Some(e)) => {
                     let l = self.lieux[&b.symbol_id.get().unwrap()];
                     self.nommer(e, &b.name, match l { Lieu::Reg(r) if !self.tot.contains(&b.symbol_id.get().unwrap()) => Some(r), _ => None }).map(|r| self.ecrire(l, r))?;
@@ -2907,7 +2927,28 @@ impl<'a> Comp<'a, '_> {
                         }
                         let Some(m) = a.as_member_expression() else {
                             if let Expression::Identifier(i) = a {
-                                if let Lieu::Global(_) = self.lieu(i)? {
+                                let l = self.lieu(i)?;
+                                // Une variable déclarée ne s'efface pas.
+                                let declaree = i.reference_id.get().is_some_and(|r| self.sc.get_reference(r).symbol_id().is_some());
+                                if let Lieu::Avec(n) = l {
+                                    let r = dest!();
+                                    self.par_avec(n, |s, o, k| {
+                                        let k = s.registre_cle(k.clone());
+                                        s.emet(Op::SupprimerEl, r, o, k);
+                                    }, |s, l| match l {
+                                        Lieu::Global(_) if !declaree => {
+                                            let n = s.g.index("globalThis");
+                                            let g = s.lire(Lieu::Global(n), None);
+                                            let k = s.texte(None, &i.name);
+                                            s.emet(Op::SupprimerEl, r, g, k);
+                                        }
+                                        _ => {
+                                            s.imm(Some(r), FAUX);
+                                        }
+                                    });
+                                    return Ok(r);
+                                }
+                                if let (Lieu::Global(_), false) = (l, declaree) {
                                     let n = self.g.index("globalThis");
                                     let r = dest!();
                                     let g = self.lire(Lieu::Global(n), None);
@@ -3292,6 +3333,7 @@ impl<'a> Comp<'a, '_> {
         Ok(v)
     }
 }
+#[derive(Clone)]
 enum Cle {
     Nom(String),
     Reg(Rg),

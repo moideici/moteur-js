@@ -2,7 +2,7 @@
 use crate::natif::{a, borne, ce_texte, ceci_simple, sous_texte, vals_de};
 use crate::objets;
 use crate::tas::*;
-use crate::vm::{rac, Res, Vm, CACHEE, SPECIALE};
+use crate::vm::{rac, Res, Vm, CACHEE, CASE, SPECIALE};
 use std::rc::Rc;
 
 type Rs<T> = Result<T, ()>;
@@ -676,13 +676,32 @@ fn regex_de(m: &mut Vm, o: V) -> Option<R> {
     m.propre(o, m.rac[rac::S_INTERNE]).filter(|&c| m.t.est(c, k::VALS) && m.t.l(c, 1) == 4 && m.t.est_texte(m.t.l(c, 2)))
 }
 pub fn regex_ctor(m: &mut Vm, b: u32, n: u32, neuf: bool) -> Res {
-    let (s, d) = (a(m, b, n, 0), a(m, b, n, 1));
-    if let Some(c) = regex_de(m, s) {
-        if !neuf && d == INDEF {
+    let (mut s, mut d) = (a(m, b, n, 0), a(m, b, n, 1));
+    let comme = est_regex(m, s)?;
+    if comme && !neuf && d == INDEF {
+        let c = m.nom_fixe("constructor");
+        let c = m.lire(s, c)?;
+        let ici = m.nom_fixe("RegExp");
+        if c == m.lire(m.rac[rac::GLOBJ], ici)? {
             return Ok(s);
         }
+    }
+    if let Some(c) = regex_de(m, s) {
         let d = if d == INDEF { m.t.l(c, 3) } else { m.txt(d)? };
-        return regex_neuve(m, m.t.l(c, 2), d);
+        let d = m.t.plat(d);
+        let o = regex_neuve(m, m.t.l(c, 2), d)?;
+        let c = regex_de(m, o).unwrap();
+        compilee(m, c)?;
+        return Ok(o);
+    }
+    if comme {
+        let c = m.nom_fixe("source");
+        let x = m.lire(s, c)?;
+        if d == INDEF {
+            let c = m.nom_fixe("flags");
+            d = m.lire(s, c)?;
+        }
+        s = x;
     }
     let vide = m.rac[rac::T_VIDE];
     let (s, d) = (if s == INDEF { vide } else { m.txt(s)? }, if d == INDEF { vide } else { m.txt(d)? });
@@ -698,11 +717,12 @@ fn compilee(m: &mut Vm, c: R) -> Rs<Rc<regress::Regex>> {
     if m.t.l(c, 5) == j {
         return Ok(m.regexes[val_ent(m.t.l(c, 4)) as usize].clone());
     }
-    let cle = (m.rust(m.t.l(c, 2)), m.rust(m.t.l(c, 3)));
+    let cle = (unites(m, m.t.l(c, 2)), m.rust(m.t.l(c, 3)));
     let i = match m.regex.get(&cle) {
         Some(&i) => i,
         None => {
-            let (s, d) = &cle;
+            let (u, d) = &cle;
+            let s = &String::from_utf16_lossy(u);
             if d.chars().any(|x| !"dgimsuvy".contains(x) || d.matches(x).count() > 1) {
                 let e = format!("SyntaxError: Invalid flags supplied to RegExp constructor '{d}'");
                 return Err(m.erreur(&e));
@@ -714,7 +734,9 @@ fn compilee(m: &mut Vm, c: R) -> Rs<Rc<regress::Regex>> {
                 return Err(m.erreur(&e));
             }
             let f = regress::Flags::new(d.chars().filter(|c| "imsuv".contains(*c)).map(|c| c as u32));
-            let r = match regress::Regex::with_flags(s, f) {
+            // Sans `u` ni `v`, le motif se lit unité par unité, comme le texte.
+            let points: Vec<u32> = if d.contains(['u', 'v']) || s.contains("(?<") { char::decode_utf16(u.iter().copied()).map(|c| c.map_or_else(|e| e.unpaired_surrogate() as u32, u32::from)).collect() } else { u.iter().map(|&x| x as u32).collect() };
+            let r = match regress::Regex::from_unicode(points.into_iter(), f) {
                 Ok(r) => r,
                 Err(e) => {
                     let e = format!("SyntaxError: Invalid regular expression: /{s}/{d}: {e}");
@@ -737,6 +759,38 @@ struct Prise {
     f: usize,
     l: Vec<Option<(usize, usize)>>,
     noms: Vec<(String, Option<(usize, usize)>)>,
+}
+/// Retient la dernière occurrence, pour les anciens `RegExp.$1` : le texte et des positions, rien n'est découpé.
+fn noter(m: &mut Vm, s: R, p: &Prise) {
+    m.rac[rac::REGEX_SUJET] = s;
+    m.prises.clear();
+    m.prises.push(Some((p.d, p.f)));
+    m.prises.extend_from_slice(&p.l);
+}
+/// `k` : 0 l'occurrence, 1 à 9 un groupe, -2 le dernier groupe, -3 avant, -4 après, -5 le texte.
+pub fn regex_derniere(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let k = val_ent(a(m, b, n, 0));
+    let s = m.rac[rac::REGEX_SUJET];
+    let vide = m.rac[rac::T_VIDE];
+    if s == 0 {
+        return Ok(vide);
+    }
+    let Some(&Some((d, f))) = m.prises.first() else { return Ok(if k == -5 { s } else { vide }) };
+    let l = m.t.l(s, 1) as usize;
+    let p = match k {
+        -5 => return Ok(s),
+        -3 => Some((0, d)),
+        -4 => Some((f, l)),
+        -2 => m.prises[1..].last().copied().flatten(),
+        k => m.prises.get(k as usize).copied().flatten(),
+    };
+    Ok(p.map_or(vide, |p| part(m, s, Some(p))))
+}
+pub fn regex_entree(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let s = arg_texte(m, b, n, 0)?;
+    m.rac[rac::REGEX_SUJET] = s;
+    m.prises.clear();
+    Ok(INDEF)
 }
 /// Première occurrence à partir de `d`, dans un texte à plat.
 fn chercher(m: &mut Vm, r: &regress::Regex, s: R, d: usize, unicode: bool) -> Option<Prise> {
@@ -768,9 +822,20 @@ fn essayer(m: &mut Vm, o: V, c: R, s: R) -> Rs<Option<Prise>> {
     let r = compilee(m, c)?;
     let (g, y) = (a_drapeau(m, c, b'g'), a_drapeau(m, c, b'y'));
     let li = m.nom(LAST);
-    let d = if g || y { let v = m.lire(o, li)?; m.num(v)? } else { 0.0 };
+    let v = m.lire(o, li)?;
+    let d = m.num(v)?;
+    let mut d = if g || y { d } else { 0.0 };
     let u = a_drapeau(m, c, b'u') || a_drapeau(m, c, b'v');
+    if u && d > 0.0 && d < m.t.l(s, 1) as f64 && m.t.sorte(s) == k::T16 {
+        let (i, x) = (d as usize, m.t.uni(s));
+        if (0xdc00..0xe000).contains(&x[i]) && (0xd800..0xdc00).contains(&x[i - 1]) {
+            d -= 1.0;
+        }
+    }
     let p = if d > m.t.l(s, 1) as f64 { None } else { chercher(m, &r, s, d.max(0.0) as usize, u).filter(|p| !y || p.d == d as usize) };
+    if let Some(p) = &p {
+        noter(m, s, p);
+    }
     if g || y {
         m.ecrire(o, li, ent(p.as_ref().map_or(0, |p| p.f as i32)))?;
     }
@@ -845,36 +910,172 @@ pub fn test(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 pub fn regex_source(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
     let o = m.pl(b);
-    let Some(c) = regex_de(m, o) else { return Ok(m.t.texte("(?:)")) };
-    let s = m.rust(m.t.l(c, 2));
+    let Some(c) = regex_de(m, o) else {
+        if o == m.rac[rac::P_REGEX] {
+            return Ok(m.t.texte("(?:)"));
+        }
+        return Err(m.erreur("TypeError: RegExp.prototype.source getter called on non-RegExp object"));
+    };
+    let s = unites(m, m.t.l(c, 2));
     if s.is_empty() {
         return Ok(m.t.texte("(?:)"));
     }
-    let (mut r, mut ech, mut classe) = (String::new(), false, false);
-    for x in s.chars() {
-        match x {
-            '/' if !ech && !classe => r += "\\/",
-            '\n' => r += if ech { "n" } else { "\\n" },
-            x => r.push(x),
+    let (mut r, mut ech, mut classe) = (Vec::with_capacity(s.len()), false, false);
+    for x in s {
+        let fin = match x {
+            0xa => Some("n"),
+            0xd => Some("r"),
+            0x2028 => Some("u2028"),
+            0x2029 => Some("u2029"),
+            _ => None,
+        };
+        if let Some(f) = fin {
+            if !ech {
+                r.push(b'\\' as u16);
+            }
+            r.extend(f.encode_utf16());
+        } else {
+            if x == b'/' as u16 && !ech && !classe {
+                r.push(b'\\' as u16);
+            }
+            r.push(x);
         }
         if !ech {
-            classe = (classe || x == '[') && x != ']';
+            classe = (classe || x == b'[' as u16) && x != b']' as u16;
         }
-        ech = x == '\\' && !ech;
+        ech = x == b'\\' as u16 && !ech;
+    }
+    Ok(m.t.texte16(&r))
+}
+/// Le `flags` de la norme : il interroge une à une les propriétés de l'objet, quel qu'il soit.
+pub fn regex_flags(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
+    let o = m.pl(b);
+    if !m.t.est_objet(o) {
+        return Err(m.erreur("TypeError: RegExp.prototype.flags getter called on non-object"));
+    }
+    let mut r = String::new();
+    for (nom, c) in [("hasIndices", 'd'), ("global", 'g'), ("ignoreCase", 'i'), ("multiline", 'm'), ("dotAll", 's'), ("unicode", 'u'), ("unicodeSets", 'v'), ("sticky", 'y')] {
+        let n = m.nom_fixe(nom);
+        let v = m.lire(o, n)?;
+        if m.vrai(v) {
+            r.push(c);
+        }
     }
     Ok(m.t.texte(&r))
 }
-pub fn regex_flags(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
-    let (_, c) = cette_regex(m, b)?;
-    let s = m.rust(m.t.l(c, 3));
-    let mut l: Vec<char> = s.chars().collect();
-    l.sort();
-    Ok(m.t.texte(&l.into_iter().collect::<String>()))
+pub fn regex_texte(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
+    let o = m.pl(b);
+    if !m.t.est_objet(o) {
+        return Err(m.erreur("TypeError: RegExp.prototype.toString called on non-object"));
+    }
+    let mut l = vec![b'/' as u16];
+    for nom in ["source", "flags"] {
+        let n = m.nom_fixe(nom);
+        let v = m.lire(o, n)?;
+        let v = m.txt(v)?;
+        let v = m.t.plat(v);
+        l.extend(unites(m, v));
+        if nom == "source" {
+            l.push(b'/' as u16);
+        }
+    }
+    Ok(m.t.texte16(&l))
 }
-pub fn regex_texte(m: &mut Vm, b: u32, n: u32, c: bool) -> Res {
-    let (s, d) = (regex_source(m, b, n, c)?, regex_flags(m, b, n, c)?);
-    let (s, d) = (m.rust(s), m.rust(d));
-    Ok(m.t.texte(&format!("/{s}/{d}")))
+/// Drapeaux écrits d'une expression régulière, `undefined` pour autre chose.
+pub fn regex_drapeaux(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let o = a(m, b, n, 0);
+    Ok(regex_de(m, o).map_or(INDEF, |c| m.t.l(c, 3)))
+}
+/// Symboles des opérations que la page peut remplacer, dans l'ordre de `REGEX_ORIGINE`.
+pub const OPERATIONS: [&str; 5] = ["match", "matchAll", "replace", "search", "split"];
+/// Garde ce que sont à l'origine les membres de `RegExp.prototype` que consultent ces opérations :
+/// [nom, valeur]*, les cinq symboles d'abord.
+pub fn regex_figer(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    let p = m.rac[rac::P_REGEX];
+    let sym = m.nom("Symbol");
+    let sym = m.lire(m.rac[rac::GLOBJ], sym)?;
+    let mut cles = vec![];
+    for n in OPERATIONS {
+        let n = m.nom(n);
+        let s = m.lire(sym, n)?;
+        cles.push(s);
+    }
+    for n in ["exec", "flags", "global", "unicode", "constructor"] {
+        cles.push(m.nom(n));
+    }
+    let mut l = vec![];
+    for c in cles {
+        let f = m.t.l(p, 1);
+        let x = m.chercher(f, c).map(|x| m.lire_case(p, m.lignes(f), x & CASE));
+        l.extend([c, x.unwrap_or(INDEF)]);
+    }
+    let l = vals_de(m, &l);
+    m.rac[rac::REGEX_ORIGINE] = l;
+    Ok(INDEF)
+}
+/// Une expression régulière sans rien de changé : les méthodes natives font alors ce que dit la norme
+/// sans passer par ses propriétés.
+fn intacte(m: &mut Vm, x: V) -> bool {
+    let orig = m.rac[rac::REGEX_ORIGINE];
+    if orig == 0 {
+        // Pendant `base.js`, rien n'a pu être changé.
+        return regex_de(m, x).is_some();
+    }
+    if regex_de(m, x).is_none() || m.proto_de(x) != m.rac[rac::P_REGEX] || m.nombre(m.t.l(x, 1)) != 2 {
+        return false;
+    }
+    let p = m.rac[rac::P_REGEX];
+    let f = m.t.l(p, 1);
+    (0..m.t.l(orig, 1) / 2).all(|i| {
+        let (c, v) = (m.t.l(orig, 2 + 2 * i as usize), m.t.l(orig, 3 + 2 * i as usize));
+        m.case(f, c).is_some_and(|x| m.lire_case(p, m.lignes(f), x & CASE) == v)
+    })
+}
+pub fn regex_intacte(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let x = a(m, b, n, 0);
+    Ok(bool_v(intacte(m, x)))
+}
+fn invoquer(m: &mut Vm, x: V, op: usize, s: V) -> Res {
+    let c = m.t.l(m.rac[rac::REGEX_ORIGINE], 2 + 2 * op);
+    let f = m.lire(x, c)?;
+    m.appeler(f, x, &[s])
+}
+/// `s.replace(x, …)` et les siennes : si `x` est un objet qui sait faire l'opération, c'est lui qui la fait.
+fn deleguer(m: &mut Vm, b: u32, n: u32, op: usize, reste: u32) -> Rs<Option<V>> {
+    let ceci = m.pl(b);
+    if matches!(ceci, INDEF | NUL) {
+        let e = format!("TypeError: String.prototype.{} called on null or undefined", OPERATIONS[op]);
+        return Err(m.erreur(&e));
+    }
+    let x = a(m, b, n, 0);
+    if !m.t.est_objet(x) || m.rac[rac::REGEX_ORIGINE] == 0 || intacte(m, x) {
+        return Ok(None);
+    }
+    let s = m.t.l(m.rac[rac::REGEX_ORIGINE], 2 + 2 * op);
+    let f = m.lire(x, s)?;
+    if matches!(f, INDEF | NUL) {
+        return Ok(None);
+    }
+    let mut l = vec![ceci];
+    l.extend((1..=reste).map(|i| a(m, b, n, i)));
+    m.appeler(f, x, &l).map(Some)
+}
+/// `compile` : la même expression régulière, avec un autre motif.
+pub fn regex_refaire(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (o, mut s, mut d) = (a(m, b, n, 0), a(m, b, n, 1), a(m, b, n, 2));
+    if let Some(c) = regex_de(m, s) {
+        (s, d) = (m.t.l(c, 2), m.t.l(c, 3));
+    }
+    let vide = m.rac[rac::T_VIDE];
+    let s = if s == INDEF { vide } else { m.txt(s)? };
+    let s = m.t.plat(s);
+    let d = if d == INDEF { vide } else { m.txt(d)? };
+    let d = m.t.plat(d);
+    let c = vals_de(m, &[s, d, ent(0), ent(-1)]);
+    compilee(m, c)?;
+    let cle = m.rac[rac::S_INTERNE];
+    m.definir(o, cle, c, CACHEE);
+    Ok(o)
 }
 /// Position suivante après une occurrence vide.
 fn avancer(m: &mut Vm, s: R, i: usize, u: bool) -> usize {
@@ -890,6 +1091,9 @@ fn toutes(m: &mut Vm, c: R, s: R, de: usize) -> Rs<Vec<Prise>> {
         let Some(p) = chercher(m, &r, s, i, u).filter(|p| !y || p.d == i) else { break };
         i = if p.f == p.d { avancer(m, s, p.f, u) } else { p.f };
         l.push(p);
+    }
+    if let Some(p) = l.last() {
+        noter(m, s, p);
     }
     Ok(l)
 }
@@ -973,7 +1177,7 @@ fn modele(m: &mut Vm, o: &mut Colle, t: &[u16], s: R, p: &Prise) {
 fn remplacer(m: &mut Vm, b: u32, n: u32, tous: bool) -> Res {
     let (x, y) = (a(m, b, n, 0), a(m, b, n, 1));
     let s = ce_texte(m, b)?;
-    let prises = if let Some(c) = regex_de(m, x) {
+    let prises = if let Some(c) = regex_de(m, x).filter(|_| intacte(m, x)) {
         if a_drapeau(m, c, b'g') {
             let li = m.nom(LAST);
             m.ecrire(x, li, ent(0))?;
@@ -1036,14 +1240,46 @@ fn remplacer(m: &mut Vm, b: u32, n: u32, tous: bool) -> Res {
 }
 /// `s.replace(x, …)` quand `x` définit lui-même l'opération (`Symbol.replace`…) : laissé de côté.
 pub fn replace(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    if let Some(r) = deleguer(m, b, n, 2, 1)? {
+        return Ok(r);
+    }
     remplacer(m, b, n, false)
 }
 pub fn replace_all(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let x = a(m, b, n, 0);
+    if m.t.est_objet(x) && !intacte(m, x) && !matches!(m.pl(b), INDEF | NUL) && est_regex(m, x)? {
+        let c = m.nom_fixe("flags");
+        let d = m.lire(x, c)?;
+        if matches!(d, INDEF | NUL) {
+            return Err(m.erreur("TypeError: replaceAll: flags is null or undefined"));
+        }
+        let d = m.txt(d)?;
+        if !m.rust(d).contains('g') {
+            return Err(m.erreur("TypeError: replaceAll must be called with a global RegExp"));
+        }
+    }
+    if let Some(r) = deleguer(m, b, n, 2, 1)? {
+        return Ok(r);
+    }
     remplacer(m, b, n, true)
+}
+/// `IsRegExp`.
+fn est_regex(m: &mut Vm, x: V) -> Rs<bool> {
+    if !m.t.est_objet(x) {
+        return Ok(false);
+    }
+    if m.rac[rac::REGEX_ORIGINE] != 0 {
+        let s = m.t.l(m.rac[rac::REGEX_ORIGINE], 2);
+        let v = m.lire(x, s)?;
+        if v != INDEF {
+            return Ok(m.vrai(v));
+        }
+    }
+    Ok(regex_de(m, x).is_some())
 }
 fn en_regex(m: &mut Vm, b: u32, n: u32, dr: &str) -> Rs<(V, R)> {
     let x = a(m, b, n, 0);
-    if let Some(c) = regex_de(m, x) {
+    if let Some(c) = regex_de(m, x).filter(|_| intacte(m, x)) {
         return Ok((x, c));
     }
     let x = if x == INDEF { m.rac[rac::T_VIDE] } else { m.txt(x)? };
@@ -1054,8 +1290,14 @@ fn en_regex(m: &mut Vm, b: u32, n: u32, dr: &str) -> Rs<(V, R)> {
     Ok((o, c))
 }
 pub fn match_(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    if let Some(r) = deleguer(m, b, n, 0, 0)? {
+        return Ok(r);
+    }
     let s = ce_texte(m, b)?;
     let (o, c) = en_regex(m, b, n, "")?;
+    if !intacte(m, o) {
+        return invoquer(m, o, 0, s);
+    }
     if !a_drapeau(m, c, b'g') {
         let d = a_drapeau(m, c, b'd');
         return Ok(essayer(m, o, c, s)?.map_or(NUL, |p| resultat(m, s, &p, d)));
@@ -1073,28 +1315,24 @@ pub fn match_(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     }
     Ok(t)
 }
-/// Rend un tableau ; `base.js` en fait un itérateur.
-pub fn match_all(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let s = ce_texte(m, b)?;
-    let (_, c) = en_regex(m, b, n, "g")?;
-    if !a_drapeau(m, c, b'g') {
-        return Err(m.erreur("TypeError: String.prototype.matchAll called with a non-global RegExp argument"));
-    }
-    let l = toutes(m, c, s, 0)?;
-    let t = m.tableau(l.len() as u32);
-    for p in l {
-        let v = resultat(m, s, &p, false);
-        m.pousser(t, v);
-    }
-    Ok(t)
-}
 pub fn search(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    if let Some(r) = deleguer(m, b, n, 3, 0)? {
+        return Ok(r);
+    }
     let s = ce_texte(m, b)?;
-    let (_, c) = en_regex(m, b, n, "")?;
+    let (o, c) = en_regex(m, b, n, "")?;
+    if !intacte(m, o) {
+        return invoquer(m, o, 3, s);
+    }
     let r = compilee(m, c)?;
-    Ok(ent(chercher(m, &r, s, 0, false).map_or(-1, |p| p.d as i32)))
+    let u = a_drapeau(m, c, b'u') || a_drapeau(m, c, b'v');
+    let y = a_drapeau(m, c, b'y');
+    Ok(ent(chercher(m, &r, s, 0, u).filter(|p| !y || p.d == 0).map_or(-1, |p| p.d as i32)))
 }
 pub fn split(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    if let Some(r) = deleguer(m, b, n, 4, 1)? {
+        return Ok(r);
+    }
     let s = ce_texte(m, b)?;
     let (x, max) = (a(m, b, n, 0), a(m, b, n, 1));
     let max = if max == INDEF { u32::MAX } else { Vm::i32_de(m.num(max)?) as u32 };
@@ -1108,7 +1346,7 @@ pub fn split(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     }
     let l = m.t.l(s, 1) as usize;
     let mut i = 0;
-    if let Some(c) = regex_de(m, x) {
+    if let Some(c) = regex_de(m, x).filter(|_| intacte(m, x)) {
         let r = compilee(m, c)?;
         let u = a_drapeau(m, c, b'u') || a_drapeau(m, c, b'v');
         if l == 0 {
