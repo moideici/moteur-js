@@ -102,6 +102,9 @@ struct Cadre<'a> {
     derive: bool,
     /// Initialiseur de champ.
     champ: bool,
+    /// En train d'évaluer les paramètres ; l'un d'eux s'appelle-t-il `arguments` ?
+    en_params: bool,
+    params_arguments: bool,
     /// Où les fléchées lisent `new.target`.
     nouv_cible: Option<Lieu>,
     /// Fonction trop longue pour des sauts sur 16 bits : chacun en passe par un saut sur 32 bits.
@@ -168,9 +171,14 @@ struct Comp<'a, 'g> {
     extra: u32,
     champs: bool,
     /// Objets des `with` ouverts, et portée de chacun.
-    avec: Vec<(Lieu, ScopeId)>,
+    /// Objets à consulter avant les noms extérieurs : leur place, leur portée (aucune s'ils viennent de
+    /// l'appelant d'un eval) et s'ils reçoivent les `var` d'un eval direct.
+    avec: Vec<(Lieu, Option<ScopeId>, bool)>,
+    /// Ce que l'eval direct sait de ses variables extérieures : objets hérités à consulter avant, et si
+    /// elles sont de la portée des `var`.
+    infos: FxHashMap<String, (u16, bool)>,
     /// Noms à chercher d'abord dans ces objets.
-    avecs: Vec<(String, Vec<Lieu>, Lieu)>,
+    avecs: Vec<(String, Vec<(Lieu, bool)>, Lieu)>,
     /// Eval direct : variables de l'appelant, par niveau de contexte et rang.
     externes: FxHashMap<String, (u16, u16)>,
     /// Débuts des fonctions à compiler avec des sauts longs, et de celles qui viennent de le demander.
@@ -205,11 +213,18 @@ enum Prive {
     Ctx(u16, u16),
 }
 /// Code passé à `eval`.
+#[derive(Default)]
 pub struct Evalue {
     /// Variables de l'appelant d'un eval direct : nom, contextes à remonter, rang.
     pub externes: Vec<(String, u16, u16)>,
     /// Où est écrit l'eval direct : ce qu'il a le droit de nommer.
     pub contexte: Contexte,
+    /// Objets `with` et de variables de l'appelant : contextes à remonter, rang, de variables ; du plus
+    /// extérieur au plus proche.
+    pub avecs: Vec<(u16, u16, bool)>,
+    pub infos: Vec<(String, u16, bool)>,
+    /// Noms qu'un `var` de l'eval ne peut pas redéclarer (`let`, `const`, `arguments` dans un paramètre).
+    pub lexicales: Vec<String>,
 }
 #[derive(Default, Clone)]
 pub struct Contexte {
@@ -218,6 +233,8 @@ pub struct Contexte {
     /// Initialiseur de champ : ni `arguments` ni `super()`.
     pub champ: bool,
     pub derive: bool,
+    /// Dans une fonction, fléchée comprise : les `var` y sont locaux.
+    pub locale: bool,
 }
 pub fn compiler(src: &str, g: &mut dyn Globales, decalage: u32) -> E<Programme> {
     compiler_pour(src, g, decalage, None)
@@ -339,7 +356,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -359,6 +376,13 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
         c.p.fonctions[0] = f;
         return Ok(c.p);
     }
+    for (remonte, rang, variables) in eval.iter().flat_map(|e| &e.avecs) {
+        c.avec.push((Lieu::Ctx(niveaux - remonte, *rang), None, *variables));
+    }
+    c.infos.extend(eval.iter().flat_map(|e| &e.infos).map(|(n, d, p)| (n.clone(), (*d, *p))));
+    // Un eval direct non strict, dans une fonction, déclare ses `var` dans l'objet de variables de celle-ci.
+    let objet_var = c.avec.iter().rev().find(|x| x.2).map(|x| x.0).filter(|_| cx.locale);
+    let mut a_declarer = vec![];
     // Déclarations du script : globales.
     let racine = sc.root_scope_id();
     // Celles d'un eval strict sont à lui ; ses `let` et ses classes, toujours.
@@ -369,8 +393,26 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             if eval.is_some() && sc.symbol_flags(sy).is_block_scoped() {
                 continue;
             }
+            let nom = sc.symbol_name(sy);
+            if !strict && !sc.symbol_flags(sy).is_block_scoped() && eval.is_some_and(|e| e.lexicales.iter().any(|x| x == nom)) {
+                return Err(format!("SyntaxError: {nom} est déjà déclaré"));
+            }
+            if let Some(o) = objet_var {
+                let dehors = match c.externes.get(nom) {
+                    Some(&(n, i)) if c.infos.get(nom).is_some_and(|x| x.1) => {
+                        c.lieux.insert(sy, Lieu::Ctx(n, i));
+                        continue;
+                    }
+                    Some(&(n, i)) => Lieu::Ctx(n, i),
+                    None => Lieu::Global(c.g.index(nom)),
+                };
+                c.avecs.push((nom.to_string(), vec![(o, true)], dehors));
+                c.lieux.insert(sy, Lieu::Avec(c.avecs.len() as u32 - 1));
+                a_declarer.push((o, nom.to_string()));
+                continue;
+            }
             if !c.externes.is_empty() {
-                if let Some(&(n, i)) = c.externes.get(sc.symbol_name(sy)) {
+                if let Some(&(n, i)) = c.externes.get(nom) {
                     c.lieux.insert(sy, Lieu::Ctx(n, i));
                     continue;
                 }
@@ -390,6 +432,18 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             let t = c.reg();
             c.emet(Op::CibleEval, t, 0, 0);
             c.cible = Some(t);
+        }
+        for (o, nom) in a_declarer {
+            let sauve = c.h().libre;
+            let o = c.lire(o, None);
+            let k = c.texte(None, &nom);
+            let t = c.reg();
+            c.emet(Op::Dans, t, k, o);
+            let j = c.emet(Op::SautV, t, 0, 0);
+            c.imm(Some(t), INDEF);
+            c.emet(Op::DefinirEl, o, k, t);
+            c.poser(vec![j])?;
+            c.h().libre = sauve;
         }
         let r = c.imm(None, INDEF);
         c.declarer(Some(racine), &[]);
@@ -438,6 +492,16 @@ impl<'a> Visit<'a> for AttendHaut {
     fn visit_variable_declaration(&mut self, v: &VariableDeclaration<'a>) {
         self.0 |= v.kind == VariableDeclarationKind::AwaitUsing;
         walk::walk_variable_declaration(self, v)
+    }
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+}
+/// Un `eval(…)` écrit dans cette fonction même.
+struct EvalDirect(bool);
+impl<'a> Visit<'a> for EvalDirect {
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.0 |= matches!(&c.callee, Expression::Identifier(i) if i.name == "eval");
+        walk::walk_call_expression(self, c);
     }
     fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
@@ -589,7 +653,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
+        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -738,7 +802,7 @@ impl<'a> Comp<'a, '_> {
             }
             Lieu::Avec(n) => {
                 let d = d.unwrap_or_else(|| self.reg());
-                self.par_avec(n, |s, o, k| {
+                self.par_avec(n, |s, o, k, _| {
                     let _ = s.lire_membre(d, o, k);
                 }, |s, l| {
                     s.lire(l, Some(d));
@@ -749,9 +813,16 @@ impl<'a> Comp<'a, '_> {
     }
     fn ecrire(&mut self, l: Lieu, r: Rg) {
         match l {
-            Lieu::Avec(n) => self.par_avec(n, |s, o, k| {
+            Lieu::Avec(n) => self.par_avec(n, |s, o, k, _| {
                 let _ = s.ecrire_membre(o, k, r);
-            }, |s, l| s.ecrire(l, r)),
+            }, |s, l| {
+                if let Lieu::Global(n) = l {
+                    if s.h().f.drapeaux & F_LAXE == 0 {
+                        s.emet32(Op::VerifGlobal, 0, n);
+                    }
+                }
+                s.ecrire(l, r)
+            }),
             Lieu::Reg(x) if x == r => {}
             Lieu::Reg(x) => {
                 self.emet(Op::Copie, x, r, 0);
@@ -782,15 +853,26 @@ impl<'a> Comp<'a, '_> {
     /// Les `with` ouverts entre l'usage et la déclaration passent d'abord.
     fn avec_de(&mut self, nom: &str, s: Option<SymbolId>, l: Lieu) -> Lieu {
         let mut o = vec![];
-        for &(ou, portee) in self.avec.iter().rev() {
-            let mut x = s.map(|s| self.sc.symbol_scope_id(s));
-            while x.is_some() && x != Some(portee) {
-                x = self.sc.scope_parent_id(x.unwrap());
+        let mut herites = match s {
+            // Déclaré par le code évalué lui-même : rien d'hérité ne passe devant.
+            Some(_) => 0,
+            None => self.infos.get(nom).map_or(if self.externes.contains_key(nom) { 0 } else { u16::MAX }, |x| x.0),
+        };
+        for &(ou, portee, variables) in self.avec.iter().rev() {
+            match portee {
+                Some(portee) => {
+                    let mut x = s.map(|s| self.sc.symbol_scope_id(s));
+                    while x.is_some() && x != Some(portee) {
+                        x = self.sc.scope_parent_id(x.unwrap());
+                    }
+                    if x.is_some() {
+                        break;
+                    }
+                }
+                None if herites == 0 => break,
+                None => herites -= 1,
             }
-            if x.is_some() {
-                break;
-            }
-            o.push(ou);
+            o.push((ou, variables));
         }
         if o.is_empty() {
             return l;
@@ -799,17 +881,17 @@ impl<'a> Comp<'a, '_> {
         Lieu::Avec(self.avecs.len() as u32 - 1)
     }
     /// Cherche le nom dans les `with` : `trouve(self, objet, nom)` s'il y est, sinon `sinon`.
-    fn par_avec(&mut self, n: u32, trouve: impl Fn(&mut Self, Rg, &Cle), sinon: impl FnOnce(&mut Self, Lieu)) {
+    fn par_avec(&mut self, n: u32, trouve: impl Fn(&mut Self, Rg, &Cle, bool), sinon: impl FnOnce(&mut Self, Lieu)) {
         let (nom, o, l) = self.avecs[n as usize].clone();
         let mut fins = vec![];
-        for x in o {
+        for (x, variables) in o {
             let sauve = self.h().libre;
             let o = self.reg();
             self.lire(x, Some(o));
             let k = self.texte(None, &nom);
             self.emet(Op::DansAvec, k, k, o);
             let j = self.emet(Op::SautF, k, 0, 0);
-            trouve(self, o, &Cle::Nom(nom.clone()));
+            trouve(self, o, &Cle::Nom(nom.clone()), variables);
             fins.push(self.emet(Op::Saut, 0, 0, 0));
             let _ = self.poser(vec![j]);
             self.h().libre = sauve;
@@ -1035,6 +1117,8 @@ impl<'a> Comp<'a, '_> {
                 }
             }
         }
+        self.h().en_params = true;
+        self.h().params_arguments = simples.iter().any(|x| self.sc.symbol_name(x.0) == "arguments");
         for (i, p) in params.items.iter().enumerate() {
             let r = i as u16 + 1;
             // Lu trop tôt par un défaut : il ne quitte la zone morte qu'ici.
@@ -1059,6 +1143,7 @@ impl<'a> Comp<'a, '_> {
                 self.motif(&p.pattern, r)?;
             }
         }
+        self.h().en_params = false;
         if let Some(r) = &params.rest {
             if let BindingPattern::BindingIdentifier(b) = &r.rest.argument {
                 let s = b.symbol_id.get().unwrap();
@@ -1076,12 +1161,34 @@ impl<'a> Comp<'a, '_> {
         if champs {
             self.emet(Op::Champs, 0, 0, 0);
         }
+        let variables = self.h().f.drapeaux & F_LAXE != 0 && {
+            let mut v = EvalDirect(false);
+            corps.iter().for_each(|s| v.visit_statement(s));
+            if let Some(e) = expr {
+                v.visit_expression(e);
+            }
+            v.0
+        };
+        if variables {
+            let r = self.reg();
+            let p = self.imm(None, NUL);
+            self.emet(Op::NeufObj, r, 0, 0);
+            self.emet(Op::Proto, r, p, 0);
+            self.emet32(Op::OuvrirCtx, 0, 1);
+            self.h().ctx += 1;
+            let l = Lieu::Ctx(self.h().ctx, 0);
+            self.ecrire(l, r);
+            self.avec.push((l, Some(scope), true));
+        }
         if let Some(e) = expr {
             let r = self.expr(e)?;
             self.rendre(Some(r));
         } else {
             self.corps(corps)?;
             self.rendre(None);
+        }
+        if variables {
+            self.avec.pop();
         }
         if let Some(g) = garde {
             self.poser(vec![g])?;
@@ -1561,7 +1668,7 @@ impl<'a> Comp<'a, '_> {
                 self.h().ctx += 1;
                 let l = Lieu::Ctx(self.h().ctx, 0);
                 self.ecrire(l, o);
-                self.avec.push((l, w.scope_id.get().unwrap()));
+                self.avec.push((l, w.scope_id.get(), false));
                 self.instr(&w.body)?;
                 self.avec.pop();
                 self.h().ctx -= 1;
@@ -2092,9 +2199,9 @@ impl<'a> Comp<'a, '_> {
         match self.c.iter().rposition(|c| !c.fleche) {
             Some(i) if i > 0 => {
                 let c = &self.c[i];
-                Contexte { fonction: true, methode: c.f.drapeaux & (F_METHODE | F_CLASSE) != 0, champ: c.champ, derive: c.derive }
+                Contexte { fonction: true, methode: c.f.drapeaux & (F_METHODE | F_CLASSE) != 0, champ: c.champ, derive: c.derive, locale: true }
             }
-            _ => self.eval.clone(),
+            _ => Contexte { locale: self.c.len() > 1 || self.eval.locale, ..self.eval.clone() },
         }
     }
     /// Clé d'un membre de classe ou d'objet, dans un registre.
@@ -2762,9 +2869,14 @@ impl<'a> Comp<'a, '_> {
                     match cal {
                         Expression::Identifier(i) if !self.avec.is_empty() && matches!(self.lieu(i)?, Lieu::Avec(_)) => {
                             let Lieu::Avec(n) = self.lieu(i)? else { unreachable!() };
-                            self.par_avec(n, |s, o, k| {
-                                s.emet(Op::Copie, ceci, o, 0);
-                                let _ = s.lire_membre(base, ceci, k);
+                            self.par_avec(n, |s, o, k, variables| {
+                                // Une fonction déclarée par un eval ne reçoit pas cet objet.
+                                if variables {
+                                    s.imm(Some(ceci), INDEF);
+                                } else {
+                                    s.emet(Op::Copie, ceci, o, 0);
+                                }
+                                let _ = s.lire_membre(base, o, k);
                             }, |s, l| {
                                 s.lire(l, Some(base));
                             });
@@ -2777,7 +2889,7 @@ impl<'a> Comp<'a, '_> {
         self.facultatif(c.optional, base)?;
         // `eval(…)` sur le nom global : eval direct, si c'est bien l'eval d'origine à l'exécution.
         let direct = match cal {
-            Expression::Identifier(i) if !c.optional && self.avec.is_empty() && i.name == "eval" => i.reference_id.get().filter(|&r| self.sc.get_reference(r).symbol_id().is_none()),
+            Expression::Identifier(i) if !c.optional && i.name == "eval" => i.reference_id.get().filter(|&r| self.sc.get_reference(r).symbol_id().is_none()),
             _ => None,
         };
         if c.arguments.iter().any(|a| a.is_spread()) {
@@ -2799,19 +2911,53 @@ impl<'a> Comp<'a, '_> {
         Ok(d)
     }
     /// Juste avant un eval direct : les variables visibles d'ici, que l'`eval` natif relira.
+    /// Nombre d'objets `with` ou de variables qui passent devant le symbole, vu d'ici.
+    fn objets_devant(&mut self, s: Option<SymbolId>) -> u16 {
+        let avant = self.avecs.len();
+        let n = match self.avec_de("", s, Lieu::Reg(0)) {
+            Lieu::Avec(n) => self.avecs[n as usize].1.len() as u16,
+            _ => 0,
+        };
+        self.avecs.truncate(avant);
+        n
+    }
     fn portee(&mut self, r: ReferenceId) {
         let ctx = self.h().ctx;
         let mut l = vec![];
         let mut vus = FxHashSet::default();
         let mut s = Some(self.sc.get_reference(r).scope_id());
+        let mut portee_var = s;
+        while let Some(x) = portee_var.filter(|&x| !self.sc.scope_flags(x).is_function() && x != self.sc.root_scope_id()) {
+            portee_var = self.sc.scope_parent_id(x);
+        }
+        let portee_var = portee_var.filter(|&x| x != self.sc.root_scope_id());
+        // Depuis un paramètre, les `let` du corps n'existent pas encore.
+        let mut dans_var = portee_var.is_some() && !self.c.last().is_some_and(|c| c.en_params);
+        // Dans un paramètre par défaut, `var arguments` heurte l'objet `arguments` (ou un paramètre ainsi nommé).
+        if self.c.last().is_some_and(|c| c.en_params && (!c.fleche || c.params_arguments)) {
+            l.push("\u{7}arguments".to_string());
+        }
         while let Some(x) = s.filter(|&x| x != self.sc.root_scope_id()) {
             let mut y: Vec<SymbolId> = self.sc.iter_bindings_in(x).collect();
             y.sort();
+            if dans_var {
+                for &y in &y {
+                    if self.sc.symbol_flags(y).is_block_scoped() && !self.sc.symbol_flags(y).is_function() {
+                        l.push(format!("\u{7}{}", self.sc.symbol_name(y)));
+                    }
+                }
+                dans_var = Some(x) != portee_var;
+            }
             for y in y {
                 if let Some(&Lieu::Ctx(n, i)) = self.lieux.get(&y) {
                     let nom = self.sc.symbol_name(y);
                     if n <= ctx && vus.insert(nom.to_string()) {
                         l.push(format!("{}\u{1}{i}\u{1}{nom}", ctx - n));
+                        let devant = self.objets_devant(Some(y));
+                        let propre = Some(x) == portee_var;
+                        if devant > 0 || propre {
+                            l.push(format!("\u{6}{devant}\u{1}{}\u{1}{nom}", propre as u8));
+                        }
                     }
                 }
             }
@@ -2825,6 +2971,14 @@ impl<'a> Comp<'a, '_> {
         for (nom, &(n, i)) in &self.externes {
             if !vus.contains(nom) && !nom.starts_with('#') {
                 l.push(format!("{}\u{1}{i}\u{1}{nom}", ctx - n));
+                // Vu d'ici : les objets ouverts depuis, plus ceux qui le précédaient déjà. La portée des
+                // `var` reste la sienne tant qu'aucune fonction ne s'est ouverte.
+                let (herites, propre) = self.infos.get(nom).copied().unwrap_or((0, false));
+                let devant = herites + self.avec.iter().filter(|x| x.1.is_some()).count() as u16;
+                let propre = propre && portee_var.is_none();
+                if devant > 0 || propre {
+                    l.push(format!("\u{6}{devant}\u{1}{}\u{1}{nom}", propre as u8));
+                }
             }
         }
         for (nom, p) in self.classes.iter().rev().flatten() {
@@ -2834,8 +2988,13 @@ impl<'a> Comp<'a, '_> {
                 }
             }
         }
+        for &(o, _, variables) in &self.avec {
+            if let Lieu::Ctx(n, i) = o {
+                l.push(format!("\u{5}{}\u{1}{i}\u{1}{}", ctx - n, variables as u8));
+            }
+        }
         let c = self.contexte();
-        let drapeaux = c.fonction as u16 | (c.methode as u16) << 1 | (c.champ as u16) << 2 | (c.derive as u16) << 3;
+        let drapeaux = c.fonction as u16 | (c.methode as u16) << 1 | (c.champ as u16) << 2 | (c.derive as u16) << 3 | (c.locale as u16) << 4;
         if drapeaux != 0 {
             l.push(format!("\u{3}{drapeaux}"));
         }
@@ -3128,7 +3287,7 @@ impl<'a> Comp<'a, '_> {
                                 let declaree = !self.en_eval && i.reference_id.get().is_some_and(|r| self.sc.get_reference(r).symbol_id().is_some());
                                 if let Lieu::Avec(n) = l {
                                     let r = dest!();
-                                    self.par_avec(n, |s, o, k| {
+                                    self.par_avec(n, |s, o, k, _| {
                                         let k = s.registre_cle(k.clone());
                                         s.emet(Op::SupprimerEl, r, o, k);
                                     }, |s, l| match l {
@@ -3175,12 +3334,13 @@ impl<'a> Comp<'a, '_> {
                                 s.emet32(Op::TypeDeGlobal, r, n);
                             }
                             l => {
+                                s.controler(i, l);
                                 let t = s.lire(l, None);
                                 s.emet(Op::TypeDe, r, t, 0);
                             }
                         };
                         match self.lieu(i)? {
-                            Lieu::Avec(n) => self.par_avec(n, |s, o, k| {
+                            Lieu::Avec(n) => self.par_avec(n, |s, o, k, _| {
                                 let _ = s.lire_membre(r, o, k);
                                 s.emet(Op::TypeDe, r, r, 0);
                             }, voulu),

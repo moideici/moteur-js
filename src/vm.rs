@@ -2009,7 +2009,7 @@ impl Vm {
     }
     /// Comme `evaluer`, avec le `this` du code évalué (celui de l'appelant pour un eval direct).
     pub(crate) fn evaluer_avec(&mut self, src: &str, ceci: V) -> Res {
-        self.evaluer_dans(src, ceci, compile::Evalue { externes: vec![], contexte: Default::default() }, 0)
+        self.evaluer_dans(src, ceci, Default::default(), 0)
     }
     /// Comme `evaluer_avec`, sous le contexte `ctx` où vivent les variables que nomme `e`.
     pub(crate) fn evaluer_dans(&mut self, src: &str, ceci: V, e: compile::Evalue, ctx: V) -> Res {
@@ -2038,7 +2038,7 @@ impl Vm {
     }
     /// Variables que voit l'eval direct en cours, et le contexte de son appelant.
     pub(crate) fn portee_eval(&mut self) -> (compile::Evalue, V) {
-        let mut e = compile::Evalue { externes: vec![], contexte: Default::default() };
+        let mut e = compile::Evalue::default();
         let Some(c) = self.cadres.last().copied() else { return (e, 0) };
         // L'instruction d'appel est la précédente ; la liste, celle d'avant.
         if c.pc >= 2 {
@@ -2050,6 +2050,25 @@ impl Vm {
                         let f: u16 = f.parse().unwrap_or(0);
                         let cx = &mut e.contexte;
                         (cx.fonction, cx.methode, cx.champ, cx.derive) = (f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0);
+                        cx.locale = f & 16 != 0;
+                        continue;
+                    }
+                    if let Some(a) = x.strip_prefix('\u{5}') {
+                        let mut a = a.split('\u{1}').map(|n| n.parse::<u16>().unwrap_or(0));
+                        if let (Some(n), Some(i), Some(var)) = (a.next(), a.next(), a.next()) {
+                            e.avecs.push((n, i, var != 0));
+                        }
+                        continue;
+                    }
+                    if let Some(a) = x.strip_prefix('\u{6}') {
+                        let mut a = a.splitn(3, '\u{1}');
+                        if let (Some(d), Some(p), Some(nom)) = (a.next(), a.next(), a.next()) {
+                            e.infos.push((nom.into(), d.parse().unwrap_or(0), p == "1"));
+                        }
+                        continue;
+                    }
+                    if let Some(nom) = x.strip_prefix('\u{7}') {
+                        e.lexicales.push(nom.into());
                         continue;
                     }
                     let mut x = x.splitn(3, '\u{1}');
