@@ -709,11 +709,50 @@
     },
   });
 
+  // ---- Math ----
+  mettre(Math, {
+    sumPrecise(items) {
+      if (items === null || items === undefined) throw new TypeError('Math.sumPrecise: not iterable');
+      const l = [];
+      for (const v of items) { if (typeof v !== 'number') throw new TypeError('Math.sumPrecise: not a number'); l[l.length] = v; }
+      return N.sommer(l);
+    },
+  });
+
   // ---- objets ----
+  const Objet = Object, toutesCles = Reflect.ownKeys, descripteurDe = Object.getOwnPropertyDescriptor;
   mettre(Object, {
-    defineProperties(o, d) { for (const c of Reflect.ownKeys(d)) if (PO.propertyIsEnumerable.call(d, c)) Object.defineProperty(o, c, d[c]); return o; },
-    getOwnPropertyDescriptors(o) { const r = {}; for (const c of Reflect.ownKeys(o)) r[c] = Object.getOwnPropertyDescriptor(o, c); return r; },
-    fromEntries(l) { const r = {}; for (const [c, v] of l) r[c] = v; return r; },
+    // Tous les descripteurs sont lus avant que le premier ne soit posé.
+    defineProperties(o, d) {
+      if (o === null || typeof o !== 'object' && typeof o !== 'function') throw new TypeError('Object.defineProperties called on non-object');
+      if (d === null || d === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const p = Object(d), cles = Reflect.ownKeys(p), lus = [];
+      for (let i = 0; i < cles.length; i++) {
+        const x = Object.getOwnPropertyDescriptor(p, cles[i]);
+        if (x !== undefined && x.enumerable) lus[lus.length] = [cles[i], N.normaliser(p[cles[i]])];
+      }
+      for (let i = 0; i < lus.length; i++) Object.defineProperty(o, lus[i][0], lus[i][1]);
+      return o;
+    },
+    getOwnPropertyDescriptors(o) {
+      if (o === null || o === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const p = Objet(o), cles = toutesCles(p), r = {};
+      for (let i = 0; i < cles.length; i++) {
+        const d = descripteurDe(p, cles[i]);
+        if (d !== undefined) creerPropriete(r, cles[i], { __proto__: null, value: d, writable: true, enumerable: true, configurable: true });
+      }
+      return r;
+    },
+    fromEntries(l) {
+      if (l === null || l === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const r = {};
+      for (const e of l) {
+        if (e === null || typeof e !== 'object' && typeof e !== 'function') throw new TypeError('Iterator value is not an entry object');
+        const c = e[0], v = e[1];
+        creerPropriete(r, c, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+      }
+      return r;
+    },
     groupBy(items, callback) { if (items === null || items === undefined) throw new TypeError('Cannot convert undefined or null to object'); if (typeof callback !== 'function') throw new TypeError('callback is not a function'); const r = Object.create(null); let i = 0; for (const v of items) { const c = callback(v, i++); (r[c] ??= []).push(v); } return r; },
   });
   mettre(Map, { groupBy(items, callback) {
@@ -723,16 +762,50 @@
     for (const v of items) { const c = callback(v, i++), g = r.get(c); if (g) g.push(v); else r.set(c, [v]); }
     return r;
   } });
-  accesseur(PO, '__proto__', function () { return Object.getPrototypeOf(this); }, function (p) { if (p === null || typeof p === 'object' || typeof p === 'function') Object.setPrototypeOf(this, p); });
-  mettre(PO, {
-    __defineGetter__(c, f) { Object.defineProperty(this, c, { get: f, enumerable: true, configurable: true }); },
-    __defineSetter__(c, f) { Object.defineProperty(this, c, { set: f, enumerable: true, configurable: true }); },
-    __lookupGetter__(c) { for (let o = this; o; o = Object.getPrototypeOf(o)) { const d = Object.getOwnPropertyDescriptor(o, c); if (d) return d.get; } },
-    __lookupSetter__(c) { for (let o = this; o; o = Object.getPrototypeOf(o)) { const d = Object.getOwnPropertyDescriptor(o, c); if (d) return d.set; } },
-  });
+  {
+    const versObjet = (t) => { if (t === null || t === undefined) throw new TypeError('Cannot convert undefined or null to object'); return Object(t); };
+    const proto = Object.getOwnPropertyDescriptor({
+      get __proto__() { return Object.getPrototypeOf(versObjet(this)); },
+      set __proto__(p) {
+        if (this === null || this === undefined) throw new TypeError('Cannot convert undefined or null to object');
+        if ((p === null || typeof p === 'object' || typeof p === 'function') && (typeof this === 'object' || typeof this === 'function')) Object.setPrototypeOf(this, p);
+      },
+    }, '__proto__');
+    accesseur(PO, '__proto__', proto.get, proto.set);
+    const acces = (o, c, f, nom) => {
+      o = versObjet(o);
+      if (typeof f !== 'function') throw new TypeError('Accessor must be a function');
+      Object.defineProperty(o, c, { __proto__: null, [nom]: f, enumerable: true, configurable: true });
+    };
+    const chercher_ = (o, c, nom) => {
+      o = versObjet(o);
+      const cle = N.cle(c);
+      for (; o !== null; o = Object.getPrototypeOf(o)) { const d = Object.getOwnPropertyDescriptor(o, cle); if (d !== undefined) return d[nom]; }
+    };
+    mettre(PO, {
+      __defineGetter__(c, f) { acces(this, c, f, 'get'); },
+      __defineSetter__(c, f) { acces(this, c, f, 'set'); },
+      __lookupGetter__(c) { return chercher_(this, c, 'get'); },
+      __lookupSetter__(c) { return chercher_(this, c, 'set'); },
+    });
+  }
   mettre(Proxy, { revocable(c, g) { const proxy = new Proxy(c, g); return { proxy, revoke() { N.revoquer(proxy); } }; } });
   Object.defineProperty(Error, 'stackTraceLimit', { value: 10, writable: true, configurable: true });
-  const Agrege = class AggregateError extends Error { constructor(l, m, o) { super(m, o); Object.defineProperty(this, 'errors', { value: [...l], writable: true, configurable: true }); } };
+  const Agrege = function AggregateError(errors, message) {
+    const o = Reflect.construct(Error, [], new.target === undefined ? Agrege : new.target);
+    const poser = (nom, value) => creerPropriete(o, nom, { __proto__: null, value, writable: true, enumerable: false, configurable: true });
+    if (message !== undefined) poser('message', `${message}`);
+    const options = arguments[2];
+    if (options !== null && (typeof options === 'object' || typeof options === 'function') && 'cause' in options) poser('cause', options.cause);
+    const liste = [];
+    for (const e of errors) liste[liste.length] = e;
+    poser('errors', liste);
+    // Un `new.target` sans prototype objet : celui d'ici, et non celui d'`Error`.
+    if (new.target !== undefined && Object.getPrototypeOf(o) === Error.prototype) Object.setPrototypeOf(o, Agrege.prototype);
+    return o;
+  };
+  Object.setPrototypeOf(Agrege, Error);
+  Object.defineProperty(Agrege, 'prototype', { value: Object.create(Error.prototype, { constructor: { value: Agrege, writable: true, configurable: true }, message: { value: '', writable: true, configurable: true } }), writable: false });
   mettre(Agrege.prototype, { name: 'AggregateError' });
 
   // ---- nombres, textes ----
@@ -741,8 +814,17 @@
   const constantes = (o, c) => { for (const n in c) Object.defineProperty(o, n, { value: c[n] }); };
   constantes(Number, { MAX_SAFE_INTEGER: E, MIN_SAFE_INTEGER: -E, MAX_VALUE: 1.7976931348623157e308, MIN_VALUE: 5e-324, EPSILON: 2.220446049250313e-16, POSITIVE_INFINITY: Infinity, NEGATIVE_INFINITY: -Infinity, NaN });
   constantes(Math, { PI: 3.141592653589793, E: 2.718281828459045, LN2: 0.6931471805599453, LN10: 2.302585092994046, LOG2E: 1.4426950408889634, LOG10E: 0.4342944819032518, SQRT2: 1.4142135623730951, SQRT1_2: 0.7071067811865476 });
-  mettre(String, { raw(t, ...l) { const s = t.raw; let r = ''; for (let i = 0; i < s.length; i++) r += s[i] + (i < s.length - 1 && i < l.length ? l[i] : ''); return r; } });
-  mettre(String.prototype, { toWellFormed() { return String(this).replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'); }, isWellFormed() { return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(this); } });
+  mettre(String, { raw(t, ...l) {
+    if (t === null || t === undefined) throw new TypeError('Cannot convert undefined or null to object');
+    const gabarit = Object(t).raw;
+    if (gabarit === null || gabarit === undefined) throw new TypeError('Cannot convert undefined or null to object');
+    const s = Object(gabarit), n = longueur(s);
+    let r = '';
+    for (let i = 0; i < n; i++) { r += `${s[i]}`; if (i + 1 < n && i < l.length) r += `${l[i]}`; }
+    return r;
+  } });
+  const ceTexte = (t) => { if (t === null || t === undefined) throw new TypeError('String.prototype method called on null or undefined'); return `${t}`; };
+  mettre(String.prototype, { toWellFormed() { return ceTexte(this).replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'); }, isWellFormed() { return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(ceTexte(this)); } });
   // Annexe B : les balises d'autrefois.
   {
     const html = (ceci, nom, balise, attribut, valeur) => {
@@ -768,9 +850,8 @@
     mettre(PD, { ['get' + n]() { return N.date(this, i, false); }, ['getUTC' + n]() { return N.date(this, i, true); } });
     if (i !== 3) mettre(PD, { ['set' + n](...l) { return N.dateMettre(this, i, false, l); }, ['setUTC' + n](...l) { return N.dateMettre(this, i, true, l); } });
   });
-  const temps = function () { return N.date(this, -1, true); };
   mettre(PD, {
-    getTime: temps, valueOf: temps, setTime(t) { return N.dateMettre(this, -1, true, [t]); }, getTimezoneOffset() { return N.date(this, 8, true); }, getYear() { return this.getFullYear() - 1900; },
+    getTime() { return N.date(this, -1, true); }, valueOf() { return N.date(this, -1, true); }, setTime(t) { return N.dateMettre(this, -1, true, [t]); }, getTimezoneOffset() { return N.date(this, 8, true); }, getYear() { return this.getFullYear() - 1900; },
     setYear(annee) {
       const t = N.date(this, -1, true);
       let y = +annee;
@@ -781,13 +862,46 @@
       return this.setFullYear(y);
     },
     toString() { return N.dateTexte(this, 0); }, toDateString() { return N.dateTexte(this, 1); }, toTimeString() { return N.dateTexte(this, 2); }, toISOString() { return N.dateTexte(this, 3); },
-    toUTCString() { return N.dateTexte(this, 4); }, toJSON() { return isNaN(this) ? null : this.toISOString(); },
+    toUTCString() { return N.dateTexte(this, 4); }, toJSON(cle) {
+      if (this === null || this === undefined) throw new TypeError('Cannot convert undefined or null to object');
+      const o = Object(this), v = primitif(o, 'number');
+      return typeof v === 'number' && v - v !== 0 ? null : o.toISOString();
+    },
     toLocaleString() { return N.dateTexte(this, 5); }, toLocaleDateString() { return N.dateTexte(this, 6); }, toLocaleTimeString() { return N.dateTexte(this, 7); },
-    [Symbol.toPrimitive](p) { const l = p === 'number' ? ['valueOf', 'toString'] : ['toString', 'valueOf']; for (const n of l) { const v = this[n](); if (v === null || typeof v !== 'object') return v; } throw new TypeError('Cannot convert object to primitive value'); },
   });
+  const ordinaireEnPrimitif = (o, l) => {
+    for (let i = 0; i < 2; i++) {
+      const f = o[l[i]];
+      if (typeof f === 'function') { const v = appliquer(f, o, []); if (v === null || typeof v !== 'object' && typeof v !== 'function') return v; }
+    }
+    throw new TypeError('Cannot convert object to primitive value');
+  };
+  const primitif = (o, conseil) => {
+    if (typeof o !== 'object' && typeof o !== 'function') return o;
+    const f = o[Symbol.toPrimitive];
+    if (f === undefined || f === null) return ordinaireEnPrimitif(o, ['valueOf', 'toString']);
+    const v = appliquer(f, o, [conseil]);
+    if (v !== null && (typeof v === 'object' || typeof v === 'function')) throw new TypeError('Cannot convert object to primitive value');
+    return v;
+  };
+  {
+    const enPrimitif = Object.getOwnPropertyDescriptor({ [Symbol.toPrimitive](conseil) {
+      if (this === null || typeof this !== 'object' && typeof this !== 'function') throw new TypeError('Date.prototype[Symbol.toPrimitive] requires that this be an Object');
+      if (conseil === 'number') return ordinaireEnPrimitif(this, ['valueOf', 'toString']);
+      if (conseil === 'string' || conseil === 'default') return ordinaireEnPrimitif(this, ['toString', 'valueOf']);
+      throw new TypeError('Invalid hint');
+    } }, Symbol.toPrimitive).value;
+    Object.defineProperty(PD, Symbol.toPrimitive, { value: enPrimitif, configurable: true });
+  }
   mettre(PD, { toGMTString: PD.toUTCString });
 
-  for (const C of [Map, Set]) Object.defineProperty(C, Symbol.species, { __proto__: null, get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, enumerable: false, configurable: true });
+  for (const C of [Map, Set, RegExp]) Object.defineProperty(C, Symbol.species, { __proto__: null, get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, enumerable: false, configurable: true });
+  {
+    const valeurDe = Symbol.prototype.valueOf;
+    const enPrimitif = Object.getOwnPropertyDescriptor({ [Symbol.toPrimitive]() { return appliquer(valeurDe, this, []); } }, Symbol.toPrimitive).value;
+    Object.defineProperty(enPrimitif, 'length', { value: 1 });
+    Object.defineProperty(Symbol.prototype, Symbol.toPrimitive, { value: enPrimitif, configurable: true });
+  }
   // ---- tables faibles ----
   // Une clé est un objet, ou un symbole non enregistré : ceux-là sont rangés à part.
   const cleDeSymbole = Symbol.keyFor;
@@ -904,9 +1018,12 @@
     Object.defineProperty(Function.prototype, 'arguments', { get: lanceur, set: lanceur, enumerable: false, configurable: true });
   }
   // `Temporal` : rien n'est évalué tant qu'aucune page n'y touche.
+  // Un module chargé à la demande se construit avec l’itérateur de tableau d’origine, même remplacé depuis.
+  const tableau = Array.prototype, iter = Symbol.iterator, origine = tableau[iter];
+  const intact = f => { const actuel = tableau[iter]; if (actuel === origine) return f(); tableau[iter] = origine; try { return f(); } finally { tableau[iter] = actuel; } };
   {
     let charge;
-    const charger = () => charge || (charge = N.temporal()(N.fuseau, N.decalage));
+    const charger = () => charge || (charge = intact(() => N.temporal()(N.fuseau, N.decalage)));
     const poser = (v) => Object.defineProperty(globalThis, 'Temporal', { value: v, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(globalThis, 'Temporal', { configurable: true, enumerable: false,
       get() { const v = charger()[0]; poser(v); return v; }, set(v) { poser(v); } });
@@ -917,7 +1034,7 @@
   // les redéfinit avec la langue de la page.
   {
     let charge;
-    const charger = () => charge || (charge = N.intl()({ tard: N.intlTard, fus: N.intlFus, fusici: N.intlIci }, { langue: () => 'en-US' }, undefined, globalThis));
+    const charger = () => charge || (charge = intact(() => N.intl()({ tard: N.intlTard, fus: N.intlFus, fusici: N.intlIci }, { langue: () => 'en-US' }, undefined, globalThis)));
     const poser = (v) => Object.defineProperty(globalThis, 'Intl', { value: v, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(globalThis, 'Intl', { configurable: true, enumerable: false, get() { const v = charger().Intl; poser(v); return v; }, set(v) { poser(v); } });
     const mettreLocale = (P, k, f) => Object.defineProperty(P, k, { value: f, writable: true, enumerable: false, configurable: true });
@@ -1065,7 +1182,8 @@
       },
       [Symbol.split](chaine, limite) {
         const rx = objet(this), s = `${chaine}`;
-        if (regexIntacte(rx) && RE[Symbol.species] === RE) return apply(natifSplit, s, [rx, limite]);
+        // Une limite à convertir pourrait recompiler l'expression : le coupeur doit être bâti avant.
+        if (regexIntacte(rx) && RE[Symbol.species] === RE && (limite === undefined || typeof limite === 'number')) return apply(natifSplit, s, [rx, limite]);
         const C = espece(rx), f = `${rx.flags}`, plein = f.includes('u') || f.includes('v');
         const coupeur = new C(rx, f.includes('y') ? f : f + 'y');
         const l = [], max = limite === undefined ? 4294967295 : limite >>> 0, n = s.length;
@@ -1233,6 +1351,7 @@
     const o = construireErreur(Error, message === undefined ? [] : [`${message}`], new.target);
     creerPropriete(o, 'error', { __proto__: null, value: error, writable: true, enumerable: false, configurable: true });
     creerPropriete(o, 'suppressed', { __proto__: null, value: suppressed, writable: true, enumerable: false, configurable: true });
+    if (new.target !== undefined && Object.getPrototypeOf(o) === Error.prototype) Object.setPrototypeOf(o, SuppressedError.prototype);
     return o;
   };
   const construireErreur = Reflect.construct;
@@ -1246,10 +1365,43 @@
     if (m === undefined || m === null) { m = v[Symbol.dispose]; attendu = asynchrone; }
     if (typeof m !== 'function') throw new TypeError('resource is not disposable');
     // Une libération synchrone employée en asynchrone : son résultat n'est pas attendu.
-    if (attendu) { const f = m; return function () { appliquer(f, this, []); }; }
+    if (attendu) { const f = m; return async function () { appliquer(f, this, []); }; }
     return m;
   };
   const supprimer = (erreur, avant) => avant === ABS ? erreur : new SuppressedError(erreur, avant);
+  // `using` : `l` empile [valeur, méthode, attend] ; `etape` rend ce qu'il faut attendre, ou l'état à la fin.
+  const noterErreur = (e, x) => { e.erreur = supprimer(x, e.erreur); };
+  N.racine('ressources', {
+    neuf: () => ({ __proto__: null, l: [], erreur: ABS, besoin: false, fait: false }),
+    ajouter(e, v, attend) {
+      if (v === null || v === undefined) { if (attend) appliquer(ajouter, e.l, [[undefined, undefined, true]]); }
+      else appliquer(ajouter, e.l, [[v, methodeJetable(v, attend), attend]]);
+      return v;
+    },
+    // Le `return()` d'un générateur n'est pas une erreur.
+    noter(e, x) { if (!N.estRetour(x)) noterErreur(e, x); },
+    finir(e) {
+      const l = e.l;
+      for (let i = l.length - 1; i >= 0; i--) { try { appliquer(l[i][1], l[i][0], []); } catch (x) { noterErreur(e, x); } }
+      if (e.erreur !== ABS) throw e.erreur;
+    },
+    etape(e) {
+      const l = e.l;
+      while (l.length) {
+        const r = l[l.length - 1], v = r[0], m = r[1], attend = r[2];
+        if (!attend && e.besoin && !e.fait) { e.besoin = false; return undefined; }
+        l.length--;
+        if (m === undefined) { e.besoin = true; continue; }
+        try {
+          const r = appliquer(m, v, []);
+          if (attend) { e.fait = true; return r; }
+        } catch (x) { noterErreur(e, x); }
+      }
+      if (e.besoin && !e.fait) { e.besoin = false; return undefined; }
+      return e;
+    },
+    conclure(e) { if (e.erreur !== ABS) throw e.erreur; },
+  });
   const pile = (nom, asynchrone) => {
     const C = class {
       #l = []; #finie = false; #genre = nom;
@@ -1322,17 +1474,22 @@
   Object.setPrototypeOf(PP, PO);
   Object.defineProperty(PP, 'then', { value: puis, writable: true, configurable: true });
   N.racine('promesse', PP);
-  const capacite = (C) => { if (C === Promise) { const [promise, resolve, reject] = N.promesse(); return { promise, resolve, reject }; } const c = {}; c.promise = new C((a, b) => { c.resolve = a; c.reject = b; }); return c; };
-  const adopter = (C, v) => { if (N.estPromesse(v) && v.constructor === C) return v; if (C === Promise && !N.estPromesse(v)) return N.de(v); const c = capacite(C); c.resolve(v); return c.promise; };
-  const collectif = (chaque) => function (l) {
+  const capacite = (C) => { if (C === Promise) { const [promise, resolve, reject] = N.promesse(); return { promise, resolve, reject }; } let resolve, reject;
+    const promise = new C((a, b) => { if (resolve !== undefined || reject !== undefined) throw new TypeError('Promise executor has already been invoked'); resolve = a; reject = b; });
+    if (typeof resolve !== 'function' || typeof reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+    return { promise, resolve, reject };
+  };
+  const adopter = (C, v) => { if (N.estPromesse(v) && v.constructor === C) return v; if (C === Promise && !N.estPromesse(v)) return N.de(v); const c = capacite(C); appliquer(c.resolve, undefined, [v]); return c.promise; };
+  // Des méthodes, et non des fonctions : ni constructibles, ni anonymes.
+  const collectif = (nom, chaque) => ({ [nom](l) {
     const c = capacite(this), r = []; let reste = 1, i = 0;
     const fini = () => { if (--reste === 0) chaque.fin(c, r); };
     try { const res = fonction(this.resolve); for (const v of l) { const k = i++; let vu = false; reste++; r[k] = undefined; const une = (f) => (x) => { if (vu) return; vu = true; f(r, k, x); fini(); }; res.call(this, v).then(chaque.oui ? une(chaque.oui) : c.resolve, chaque.non ? une(chaque.non) : c.reject); } fini(); } catch (e) { c.reject(e); }
     return c.promise;
-  };
+  } })[nom];
   // `Promise.allKeyed` : comme `all`, sur les propriétés énumérables d'un objet.
-  const parCle = (chaque) => {
-    const { m } = { m(o) {
+  const parCle = (nom, chaque) => {
+    const m = ({ [nom](o) {
       const c = capacite(this), noms = [], r = []; let reste = 1;
       const fini = () => {
         if (--reste !== 0) return;
@@ -1356,32 +1513,61 @@
         fini();
       } catch (e) { c.reject(e); }
       return c.promise;
-    } };
+    } })[nom];
     return m;
   };
+  const especeDePromesse = (C) => {
+    if (C === undefined) return Promise;
+    if (C === null || typeof C !== 'object' && typeof C !== 'function') throw new TypeError('constructor is not an object');
+    const S = C[Symbol.species];
+    if (S === undefined || S === null) return Promise;
+    if (!estConstructeur(S)) throw new TypeError('species is not a constructor');
+    return S;
+  };
+  N.racine('Promise', Promise);
+  N.racine('puisEspece', (p, oui, non, constructeur) => {
+    const C = especeDePromesse(constructeur);
+    if (C === Promise) return N.puisNu(p, oui, non);
+    const c = capacite(C);
+    const suite = (f, defaut) => (v) => {
+      let r;
+      if (typeof f !== 'function') return defaut(v);
+      try { r = f(v); } catch (e) { return appliquer(c.reject, undefined, [e]); }
+      appliquer(c.resolve, undefined, [r]);
+    };
+    N.puisNu(p, suite(oui, (v) => appliquer(c.resolve, undefined, [v])), suite(non, (e) => appliquer(c.reject, undefined, [e])));
+    return c.promise;
+  });
   mettre(PP, {
     constructor: Promise,
     catch(f) { return this.then(undefined, f); },
-    finally(f) { if (typeof f !== 'function') return this.then(f, f); const C = this.constructor || Promise; return this.then((v) => adopter(C, f()).then(() => v), (e) => adopter(C, f()).then(() => { throw e; })); },
+    finally(f) { objet(this); const C = especeDePromesse(this.constructor); if (typeof f !== 'function') return this.then(f, f); return this.then((v) => adopter(C, f()).then(() => v), (e) => adopter(C, f()).then(() => { throw e; })); },
   });
   marque(PP, 'Promise');
   mettre(Promise, {
     resolve(v) { return adopter(objet(this), v); },
-    reject(e) { const c = capacite(this); c.reject(e); return c.promise; },
+    reject(e) { const c = capacite(this); appliquer(c.reject, undefined, [e]); return c.promise; },
     withResolvers() { return capacite(this); },
-    try(f, ...a) { return new this((r) => r(f(...a))); },
-    all: collectif({ oui: (r, k, v) => { r[k] = v; }, fin: (c, r) => c.resolve(r) }),
-    allSettled: collectif({ oui: (r, k, value) => { r[k] = { status: 'fulfilled', value }; }, non: (r, k, reason) => { r[k] = { status: 'rejected', reason }; }, fin: (c, r) => c.resolve(r) }),
-    any: collectif({ non: (r, k, e) => { r[k] = e; }, fin: (c, r) => c.reject(new Agrege(r, 'All promises were rejected')) }),
-    allKeyed: parCle({ oui: (v) => v, fin: (c, r) => c.resolve(r) }),
-    allSettledKeyed: parCle({ oui: (value) => ({ status: 'fulfilled', value }), non: (reason) => ({ status: 'rejected', reason }), fin: (c, r) => c.resolve(r) }),
-    race(l) { const c = capacite(this); try { for (const v of l) this.resolve(v).then(c.resolve, c.reject); } catch (e) { c.reject(e); } return c.promise; },
+    try(f, ...a) {
+      objet(this);
+      let v;
+      try { v = f(...a); } catch (e) { const c = capacite(this); appliquer(c.reject, undefined, [e]); return c.promise; }
+      return adopter(this, v);
+    },
+    all: collectif('all', { oui: (r, k, v) => { r[k] = v; }, fin: (c, r) => c.resolve(r) }),
+    allSettled: collectif('allSettled', { oui: (r, k, value) => { r[k] = { status: 'fulfilled', value }; }, non: (r, k, reason) => { r[k] = { status: 'rejected', reason }; }, fin: (c, r) => c.resolve(r) }),
+    any: collectif('any', { non: (r, k, e) => { r[k] = e; }, fin: (c, r) => c.reject(new Agrege(r, 'All promises were rejected')) }),
+    allKeyed: parCle('allKeyed', { oui: (v) => v, fin: (c, r) => c.resolve(r) }),
+    allSettledKeyed: parCle('allSettledKeyed', { oui: (value) => ({ status: 'fulfilled', value }), non: (reason) => ({ status: 'rejected', reason }), fin: (c, r) => c.resolve(r) }),
+    race(l) { const c = capacite(this); try { const res = fonction(this.resolve); for (const v of l) appliquer(res, this, [v]).then(c.resolve, c.reject); } catch (e) { c.reject(e); } return c.promise; },
   });
+
+  Object.defineProperty(Promise, Symbol.species, { get: Object.getOwnPropertyDescriptor({ get [Symbol.species]() { return this; } }, Symbol.species).get, configurable: true });
 
   // ---- générateurs asynchrones : un générateur ordinaire dont `await` cède { attendre } ----
   const PA = {}, ATT = '\u0001attendre', gen = PG.next, leve = PG.throw, rend = PG.return;
   mettre(PA, { [A]() { return this; } });
-  mettre(PA, { async [Symbol.asyncDispose]() { const r = this.return; if (r !== undefined && r !== null) await Reflect.apply(r, this, [undefined]); } });
+  mettre(PA, { async [Symbol.asyncDispose]() { const r = this.return; if (r !== undefined && r !== null) await Reflect.apply(r, this, []); } });
   const FA = Object.create(PA);
   marque(FA, 'AsyncGenerator');
   const etats = new WeakMap();
@@ -1396,11 +1582,20 @@
       N.de(r.value).then((value) => fin(() => c.resolve({ value, done: false })), (x) => pas(leve, x));
     };
     const fin = (g) => { g(); e.file.shift(); if (e.file.length) avancer(e); };
-    if (f === rend) N.de(v).then((v) => pas(rend, v), (x) => pas(leve, x)); else pas(f, v);
+    // La promesse d'une valeur rendue peut échouer dès sa mise en place (`constructor` qui lève).
+    if (f !== rend) return pas(f, v);
+    let attendu;
+    try { attendu = adopter(Promise, v); } catch (x) { return pas(leve, x); }
+    attendu.then((v) => pas(rend, v), (x) => pas(leve, x));
   };
   const demander = (f) => function (v) { const e = etats.get(this), c = capacite(Promise); if (!e) { c.reject(new TypeError('not an async generator')); return c.promise; } e.file.push([f, v, c]); if (e.file.length === 1) avancer(e); return c.promise; };
-  mettre(FA, { next: demander(gen), throw: demander(leve), return: demander(rend) });
-  N.racine('agen', (g) => { const o = Object.create(FA); etats.set(o, { g, file: [] }); return o; });
+  {
+    const n = demander(gen), t = demander(leve), r = demander(rend);
+    mettre(FA, { next(v) { return appliquer(n, this, [v]); }, throw(v) { return appliquer(t, this, [v]); }, return(v) { return appliquer(r, this, [v]); } });
+  }
+  N.racine('agenproto', FA);
+  // L'objet rendu a le prototype que la fonction avait à l'appel.
+  N.racine('agen', (g) => { const o = Object.create(Object.getPrototypeOf(g)); etats.set(o, { g, file: [] }); return o; });
 
   // ---- constructeurs de fonctions asynchrones et génératrices ----
   const evaluer = eval;
@@ -2059,15 +2254,24 @@
   };
   const valeur = (v, g) => grand(g) ? enBig(64, v) : entierOuInfini(v);
   const revalider = (t, i) => { const n = vueInfo(t, 4); if (n < 0) throw new TypeError('TypedArray is out of bounds'); if (i >= n) throw new RangeError('out of bounds'); };
-  const modifier = (t, index, v, op) => {
+  const modifier = (t, index, v, code, op) => {
     const [g, i] = entree(t, index, true), x = valeur(v, g);
     revalider(t, i);
+    if (externe(t)) return N.atomique(code, t, i, x);
     const avant = t[i];
     t[i] = op(avant, x);
     return avant;
   };
-  // Attentes en cours dans ce seul agent : [tampon, octet, résoudre].
-  let attentes = [];
+  // Un tampon confié à d'autres fils : les accès doivent être atomiques (voir `partage.rs`).
+  const EXTERNE = 8, externe = (t) => (tamponInfo(vueInfo(t, 1), 2) & EXTERNE) !== 0;
+  const asynchrones = new Map();
+  // `k` : numéro d'une attente, négatif si elle a expiré.
+  const resoudreAttente = (k) => {
+    const n = k < 0 ? -k : k, r = appliquer(mapLire, asynchrones, [n]);
+    appliquer(mapOter, asynchrones, [n]);
+    if (r !== undefined) r(k < 0 ? 'timed-out' : 'ok');
+  };
+  N.racine('attentes', resoudreAttente);
   const peutAttendre = N.peutAttendre, dormir = N.dormir;
   const attendre = (t, index, value, timeout, asynchrone) => {
     const g = atomique(t, true), b = vueInfo(t, 1), partage = tamponInfo(b, 2) & PARTAGE;
@@ -2076,22 +2280,28 @@
     let q = +timeout;
     q = q !== q ? Infinity : plusGrand(q, 0);
     if (!asynchrone && !peutAttendre()) throw new TypeError('Atomics.wait cannot be called in this context');
-    const differe = t[i] !== v;
-    if (!asynchrone) { if (differe) return 'not-equal'; dormir(q); return 'timed-out'; }
-    if (differe) return { async: false, value: 'not-equal' };
-    if (q === 0) return { async: false, value: 'timed-out' };
-    const [p, resoudre] = N.promesse();
-    const a = [b, vueInfo(t, 2) + i * OCTETS[g], resoudre];
-    attentes[attentes.length] = a;
-    if (q !== Infinity) enFile(() => { const k = appliquer(chercherListe, attentes, [a]); if (k >= 0) { dormir(q); appliquer(retirerListe, attentes, [k, 1]); resoudre('timed-out'); } });
-    return { async: true, value: p };
+    // Une attente asynchrone doit pouvoir être réveillée par un fil qui ne recevra le tampon qu'ensuite.
+    if (asynchrone) N.externaliser(b);
+    if (externe(t)) {
+      const r = N.attendreBloc(t, i, v, q, asynchrone);
+      if (!asynchrone) return r;
+      if (typeof r === 'string') return { async: false, value: r };
+      const [p, resoudre] = N.promesse();
+      appliquer(mapMettre, asynchrones, [r, resoudre]);
+      return { async: true, value: p };
+    }
+    // Un tampon que nul autre fil ne voit : personne ne réveillera.
+    if (t[i] !== v) return 'not-equal';
+    dormir(q);
+    return 'timed-out';
   };
   mettre(Atomics, {
-    add(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a + b); },
-    and(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a & b); },
+    add(typedArray, index, value) { return modifier(typedArray, index, value, 0, (a, b) => a + b); },
+    and(typedArray, index, value) { return modifier(typedArray, index, value, 1, (a, b) => a & b); },
     compareExchange(typedArray, index, expectedValue, replacementValue) {
       const [g, i] = entree(typedArray, index, true), a = valeur(expectedValue, g), r = valeur(replacementValue, g);
       revalider(typedArray, i);
+      if (externe(typedArray)) return N.atomique(2, typedArray, i, a, r);
       const avant = typedArray[i];
       // Comparaison sur les octets : la valeur attendue est d'abord ramenée au type des éléments.
       const t = meme(typedArray, 1);
@@ -2099,38 +2309,111 @@
       if (avant === t[0]) typedArray[i] = r;
       return avant;
     },
-    exchange(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => b); },
+    exchange(typedArray, index, value) { return modifier(typedArray, index, value, 3, (a, b) => b); },
     isLockFree(size) { const n = entierOuInfini(size); return n === 1 || n === 2 || n === 4 || n === 8; },
-    load(typedArray, index) { const [, i] = entree(typedArray, index, false); revalider(typedArray, i); return typedArray[i]; },
+    load(typedArray, index) { const [, i] = entree(typedArray, index, false); revalider(typedArray, i); return externe(typedArray) ? N.atomique(4, typedArray, i) : typedArray[i]; },
     notify(typedArray, index, count) {
       atomique(typedArray, true);
-      const i = position(typedArray, index);
-      let c = count === undefined ? Infinity : plusGrand(entierOuInfini(count), 0);
-      const b = vueInfo(typedArray, 1);
-      if (!(tamponInfo(b, 2) & PARTAGE)) return 0;
-      const o = vueInfo(typedArray, 2) + i * OCTETS[vueInfo(typedArray, 0)], reste = [];
-      let n = 0;
-      for (const a of attentes) if (n < c && a[0] === b && a[1] === o) { n++; a[2]('ok'); } else reste[reste.length] = a;
-      attentes = reste;
+      const i = position(typedArray, index), c = count === undefined ? Infinity : plusGrand(entierOuInfini(count), 0);
+      if (!externe(typedArray)) return 0;
+      const n = N.notifier(typedArray, i, c);
+      for (let k = N.attenteReveillee(); k !== 0; k = N.attenteReveillee()) resoudreAttente(k);
       return n;
     },
-    or(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a | b); },
+    or(typedArray, index, value) { return modifier(typedArray, index, value, 5, (a, b) => a | b); },
     pause() { const n = arguments[0]; if (n !== undefined) { if (typeof n !== 'number' || tronquer(n) !== n) throw new TypeError('iterationNumber must be an integer'); if (n < 0) throw new RangeError('iterationNumber must be positive'); } },
     store(typedArray, index, value) {
       const [g, i] = entree(typedArray, index, true), v = grand(g) ? enBig(64, value) : entierOuInfini(value);
       const rendu = grand(g) ? (typeof value === 'bigint' ? value : BigInt(value)) : v;
       revalider(typedArray, i);
-      typedArray[i] = v;
+      if (externe(typedArray)) N.atomique(6, typedArray, i, v);
+      else typedArray[i] = v;
       return rendu;
     },
-    sub(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a - b); },
+    sub(typedArray, index, value) { return modifier(typedArray, index, value, 7, (a, b) => a - b); },
     wait(typedArray, index, value, timeout) { return attendre(typedArray, index, value, timeout, false); },
     waitAsync(typedArray, index, value, timeout) { return attendre(typedArray, index, value, timeout, true); },
-    xor(typedArray, index, value) { return modifier(typedArray, index, value, (a, b) => a ^ b); },
+    xor(typedArray, index, value) { return modifier(typedArray, index, value, 8, (a, b) => a ^ b); },
   });
   marque(Atomics, 'Atomics');
 
   mettre(global, { SuppressedError, DisposableStack, AsyncDisposableStack, Iterator, AggregateError: Agrege, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, ArrayBuffer, SharedArrayBuffer, DataView, Atomics, ...types });
+
+  // ---- JSON ----
+  {
+    const { parse, stringify } = JSON, bruts = new WeakSet(), ajouterBrut = bruts.add, estBrut = bruts.has;
+    const cles = Object.keys, estTableau = Array.isArray, memes = Object.is, retirer = Reflect.deleteProperty, creer_ = Reflect.defineProperty;
+    const tranche = String.prototype.slice, Table = Map, lireT = Map.prototype.get, mettreT = Map.prototype.set, figer = Object.freeze, sansProto = Object.create;
+    // Relit un texte déjà reconnu valide, en gardant la source de chaque valeur.
+    const relire = (s) => {
+      let i = 0;
+      const blancs = () => { while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r')) i++; };
+      const mot = () => {
+        const d = i;
+        if (s[i] === '"') { for (i++; s[i] !== '"'; i++) if (s[i] === '\\') i++; i++; }
+        else while (i < s.length && s[i] !== ',' && s[i] !== ']' && s[i] !== '}' && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\n' && s[i] !== '\r') i++;
+        return appliquer(tranche, s, [d, i]);
+      };
+      const valeur = () => {
+        blancs();
+        if (s[i] === '[') {
+          i++;
+          const v = [], e = [];
+          for (blancs(); s[i] !== ']'; blancs()) { const r = valeur(); creer_(v, v.length, donnee(r.v)); creer_(e, e.length, donnee(r)); blancs(); if (s[i] === ',') i++; }
+          i++;
+          return { v, e };
+        }
+        if (s[i] === '{') {
+          i++;
+          const v = {}, e = new Table();
+          for (blancs(); s[i] !== '}'; blancs()) { const c = parse(mot()); blancs(); i++; const r = valeur(); creer_(v, c, donnee(r.v)); appliquer(mettreT, e, [c, r]); blancs(); if (s[i] === ',') i++; }
+          i++;
+          return { v, e };
+        }
+        const source = mot();
+        return { v: parse(source), source };
+      };
+      return valeur();
+    };
+    const donnee = (value) => ({ __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    N.racine('revivre', (texte, reviver) => {
+      const revoir = (tenant, cle, r) => {
+        const v = tenant[cle], contexte = {};
+        let dedans;
+        // Modifiée depuis l'analyse, une valeur n'a plus de source.
+        if (r !== undefined && memes(r.v, v)) {
+          if (r.e !== undefined) dedans = r.e;
+          else creer_(contexte, 'source', donnee(r.source));
+        }
+        if (v !== null && typeof v === 'object') {
+          const tab = estTableau(v), noms = tab ? undefined : cles(v), n = tab ? longueur(v) : noms.length;
+          for (let i = 0; i < n; i++) {
+            const c = tab ? '' + i : noms[i];
+            const x = revoir(v, c, dedans === undefined ? undefined : tab ? (estTableau(dedans) ? dedans[i] : undefined) : (estTableau(dedans) ? undefined : appliquer(lireT, dedans, [c])));
+            if (x === undefined) retirer(v, c);
+            else creer_(v, c, donnee(x));
+          }
+        }
+        return appliquer(reviver, tenant, [cle, v, contexte]);
+      };
+      const r = relire(texte), racine = {};
+      creer_(racine, '', donnee(r.v));
+      return revoir(racine, '', r);
+    });
+    mettre(JSON, {
+      rawJSON(text) {
+        const s = `${text}`, blanc = (c) => c === '\t' || c === '\n' || c === '\r' || c === ' ';
+        if (s === '' || blanc(s[0]) || blanc(s[s.length - 1]) || s[0] === '{' || s[0] === '[') throw new SyntaxError('JSON.rawJSON: invalid value');
+        parse(s);
+        const o = sansProto(null);
+        creer_(o, 'rawJSON', donnee(s));
+        N.coller(o, s);
+        appliquer(ajouterBrut, bruts, [o]);
+        return figer(o);
+      },
+      isRawJSON(v) { return appliquer(estBrut, bruts, [v]); },
+    });
+  }
 
   // ---- `length` des fonctions de base, là où celle qui découle de leur écriture n'est pas la bonne ----
   for (const [n, liste] of [
@@ -2140,7 +2423,7 @@
     [0, 'String.prototype.toLocaleUpperCase String.prototype.toLocaleLowerCase String.prototype.toString String.prototype.valueOf String.prototype.trim'],
     [0, 'String.prototype.trimStart String.prototype.trimEnd String.prototype.normalize Math.random Date.now RegExp.prototype.toString RegExp.prototype.source:get'],
     [0, 'RegExp.prototype.flags:get Error.prototype.toString Map Map.prototype.clear Map.prototype.size:get Set Set.prototype.clear Set.prototype.size:get WeakMap'],
-    [0, 'WeakSet BigInt.prototype.toString BigInt.prototype.valueOf'],
+    [0, 'WeakSet BigInt.prototype.toString BigInt.prototype.valueOf Function.prototype.toString'],
     [1, 'Array.prototype.flatMap Array.prototype.findLast Array.prototype.findLastIndex Date.prototype.setDate Date.prototype.setUTCDate Date.prototype.setMilliseconds'],
     [1, 'Date.prototype.setUTCMilliseconds Date.prototype.toJSON FinalizationRegistry FinalizationRegistry.prototype.unregister'],
     [2, 'Object.is Object.assign Object.create Object.getOwnPropertyDescriptor Object.setPrototypeOf Object.hasOwn Array.prototype.slice Array.prototype.splice'],
@@ -2149,7 +2432,7 @@
     [2, 'Reflect.construct Reflect.has Reflect.get Reflect.deleteProperty Reflect.setPrototypeOf Reflect.getOwnPropertyDescriptor Date.prototype.setMonth'],
     [2, 'Date.prototype.setUTCMonth Date.prototype.setSeconds Date.prototype.setUTCSeconds RegExp RegExp.prototype.compile Error.captureStackTrace AggregateError'],
     [2, 'Map.prototype.set FinalizationRegistry.prototype.register Promise.prototype.then Proxy'],
-    [2, 'BigInt.asIntN BigInt.asUintN'],
+    [2, 'BigInt.asIntN BigInt.asUintN Function.prototype.apply'],
     [3, 'Object.defineProperty JSON.stringify Reflect.apply Reflect.set Reflect.defineProperty Date.prototype.setFullYear Date.prototype.setUTCFullYear'],
     [3, 'Date.prototype.setMinutes Date.prototype.setUTCMinutes'],
     [4, 'Date.prototype.setHours Date.prototype.setUTCHours'],

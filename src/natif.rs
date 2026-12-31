@@ -1,5 +1,6 @@
 //! Fonctions courantes en Rust. Celles qui rappellent du JavaScript (`map`, `reduce`…) sont des
 //! itérations pas à pas : `suite` prépare l'appel suivant, l'interpréteur l'exécute lui-même.
+use crate::{agents as ag, partage as pa};
 use crate::objets::{self, symbole};
 use crate::tas::*;
 use crate::texte as tx;
@@ -246,11 +247,12 @@ pub fn commencer(m: &mut Vm, g: Genre, b: u32, n: u32) -> Result<Genre, ()> {
             if n >= 2 {
                 m.pl(b + 2)
             } else {
-                if len == 0 {
+                // La première case présente.
+                let Some(i) = (0..len).find(|&i| m.el(t, i) != TROU) else {
                     return Err(m.erreur("TypeError: Reduce of empty array with no initial value"));
-                }
-                m.pw(b + 4, ent(1));
-                m.el(t, 0)
+                };
+                m.pw(b + 4, ent(i as i32 + 1));
+                m.el(t, i)
             }
         }
         _ => INDEF,
@@ -902,7 +904,8 @@ fn reverse(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
 fn char_code(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = ce_texte(m, b)?;
     let i = a(m, b, n, 0);
-    let i = if i == INDEF { 0.0 } else { m.num(i)? };
+    let i = if i == INDEF { 0.0 } else { m.num(i)?.trunc() };
+    let i = if i.is_nan() { 0.0 } else { i };
     if !(i >= 0.0 && i < m.t.l(s, 1) as f64) {
         return Ok(m.t.reel(f64::NAN));
     }
@@ -1009,7 +1012,7 @@ maths! {
     m_clz32 |x| (Vm::i32_de(x) as u32).leading_zeros() as f64;
     m_floor f64::floor;
     m_ceil f64::ceil;
-    m_round |x| { let r = (x + 0.5).floor(); if r - x > 0.5 { r - 1.0 } else if r == 0.0 && x.is_sign_negative() { -0.0 } else { r } };
+    m_round |x| { let f = x.floor(); let r = if x - f >= 0.5 { f + 1.0 } else { f }; if r == 0.0 && x.is_sign_negative() { -0.0 } else { r } };
     m_trunc f64::trunc;
     m_abs f64::abs;
     m_sqrt f64::sqrt;
@@ -1018,7 +1021,8 @@ fn m_max(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let mut r = f64::NEG_INFINITY;
     for i in 0..n {
         let x = m.num(m.pl(b + 1 + i))?;
-        r = if x.is_nan() || r.is_nan() { f64::NAN } else { r.max(x) };
+        // `+0` l'emporte sur `-0`.
+        r = if x.is_nan() || r.is_nan() { f64::NAN } else if x > r || (x == r && r.is_sign_negative()) { x } else { r };
     }
     Ok(m.t.nombre(r))
 }
@@ -1026,11 +1030,72 @@ fn m_min(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let mut r = f64::INFINITY;
     for i in 0..n {
         let x = m.num(m.pl(b + 1 + i))?;
-        r = if x.is_nan() || r.is_nan() { f64::NAN } else { r.min(x) };
+        r = if x.is_nan() || r.is_nan() { f64::NAN } else if x < r || (x == r && x.is_sign_negative()) { x } else { r };
     }
     Ok(m.t.nombre(r))
 }
 
+fn m_f16round(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let x = a(m, b, n, 0);
+    let x = m.num(x)?;
+    Ok(m.t.nombre(crate::vues::de_f16(crate::vues::en_f16(x))))
+}
+/// `Math.sumPrecise` sur un tableau de nombres : somme exacte, arrondie une seule fois.
+fn sommer(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let l = a(m, b, n, 0);
+    let (mut plus, mut moins, mut nan, mut zero_neg) = (false, false, false, true);
+    // En multiples de 2^-1074, la plus petite valeur représentable.
+    let mut s = num_bigint::BigInt::from(0);
+    for i in 0..m.t.l(l, 4) {
+        let v = m.el(l, i);
+        let x = m.num(v)?;
+        zero_neg &= x == 0.0 && x.is_sign_negative();
+        if x.is_nan() {
+            nan = true;
+        } else if x == f64::INFINITY {
+            plus = true;
+        } else if x == f64::NEG_INFINITY {
+            moins = true;
+        } else {
+            let bits = x.to_bits();
+            let e = (bits >> 52 & 0x7ff) as u32;
+            let f = bits & 0xf_ffff_ffff_ffff;
+            let (mantisse, e) = if e == 0 { (f, 0) } else { (f | 1 << 52, e - 1) };
+            let t = num_bigint::BigInt::from(mantisse) << e;
+            if x < 0.0 { s -= t } else { s += t }
+        }
+    }
+    let r = if nan || (plus && moins) {
+        f64::NAN
+    } else if plus {
+        f64::INFINITY
+    } else if moins {
+        f64::NEG_INFINITY
+    } else if zero_neg {
+        -0.0
+    } else {
+        arrondir(&s)
+    };
+    Ok(m.t.nombre(r))
+}
+/// `s * 2^-1074` au plus proche, les demis vers le pair.
+fn arrondir(s: &num_bigint::BigInt) -> f64 {
+    let grand = s.magnitude();
+    let bits = grand.bits();
+    let signe = if s.sign() == num_bigint::Sign::Minus { 1u64 << 63 } else { 0 };
+    if bits <= 53 {
+        // Dénormalisés et petits nombres : les bits sont ceux du réel.
+        return f64::from_bits(signe | u64::try_from(grand).unwrap_or(0));
+    }
+    let coupe = bits - 53;
+    let haut = u64::try_from(grand >> coupe).unwrap_or(0);
+    let moitie = grand.bit(coupe - 1);
+    let reste = grand.trailing_zeros().is_some_and(|z| z < coupe - 1);
+    let q = haut + (moitie && (reste || haut & 1 != 0)) as u64;
+    // Exposant : le bit implicite de `q` s'y ajoute, une retenue passe au suivant.
+    let x = (coupe << 52) + q;
+    f64::from_bits(signe | x.min(f64::INFINITY.to_bits()))
+}
 fn m_atan2(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (y, x) = (a(m, b, n, 0), a(m, b, n, 1));
     let r = m.num(y)?.atan2(m.num(x)?);
@@ -1101,7 +1166,7 @@ pub static NATIFS: &[Natif] = &[
     n(OB, "preventExtensions", ob::prevent), n(OB, "isFrozen", ob::is_frozen), n(OB, "isSealed", ob::is_sealed), n(OB, "isExtensible", ob::is_extensible),
     n(OB, "setPrototypeOf", ob::set_proto), n(OB, "hasOwn", ob::has_own),
     n(PO, "hasOwnProperty", ob::has_own_), n(PO, "toString", ob::to_string), n(PO, "isPrototypeOf", ob::est_proto), n(PO, "propertyIsEnumerable", ob::enumerable),
-    n(PO, "valueOf", ob::ceci), n(PO, "toLocaleString", tx::en_texte),
+    n(PO, "valueOf", ob::en_objet), n(PO, "toLocaleString", tx::en_texte),
     n(Dans("Array"), "isArray", est_tableau), n(Dans("Symbol"), "for", symbol_for), n(Dans("Symbol"), "keyFor", ob::cle_de_symbole),
     it(PF, "call", Genre::Appel), it(PF, "apply", Genre::Applique), n(PF, "bind", ob::bind), n(PF, "toString", ob::fon_texte),
     n(PT, "push", push), n(PT, "pop", pop), n(PT, "slice", slice), n(PT, "concat", concat), n(PT, "indexOf", index_of), n(PT, "lastIndexOf", last_index_of),
@@ -1130,7 +1195,7 @@ pub static NATIFS: &[Natif] = &[
     n(MA, "max", m_max), n(MA, "min", m_min), n(MA, "sin", m_sin), n(MA, "cos", m_cos), n(MA, "tan", m_tan), n(MA, "asin", m_asin), n(MA, "acos", m_acos),
     n(MA, "atan", m_atan), n(MA, "sinh", m_sinh), n(MA, "cosh", m_cosh), n(MA, "tanh", m_tanh), n(MA, "asinh", m_asinh), n(MA, "acosh", m_acosh), n(MA, "atanh", m_atanh),
     n(MA, "exp", m_exp), n(MA, "expm1", m_expm1), n(MA, "log", m_log), n(MA, "log2", m_log2), n(MA, "log10", m_log10), n(MA, "log1p", m_log1p), n(MA, "cbrt", m_cbrt),
-    n(MA, "sign", m_sign), n(MA, "fround", m_fround), n(MA, "clz32", m_clz32), n(MA, "atan2", m_atan2), n(MA, "pow", m_pow), n(MA, "hypot", m_hypot), n(MA, "imul", m_imul),
+    n(MA, "sign", m_sign), n(MA, "f16round", m_f16round), n(IN, "sommer", sommer), n(MA, "fround", m_fround), n(MA, "clz32", m_clz32), n(MA, "atan2", m_atan2), n(MA, "pow", m_pow), n(MA, "hypot", m_hypot), n(MA, "imul", m_imul),
     n(MA, "random", m_random),
     n(Global, "BigInt", gr::ctor), n(Dans("BigInt"), "asIntN", gr::as_int_n), n(Dans("BigInt"), "asUintN", gr::as_uint_n),
     n(Proto(rac::P_BIG), "toString", gr::en_texte), n(Proto(rac::P_BIG), "valueOf", gr::valeur),
@@ -1149,7 +1214,10 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher),
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
-    n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir),
+    n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir), n(IN, "estRetour", est_retour),
+    n(IN, "atomique", pa::atomique), n(IN, "notifier", pa::notifier), n(IN, "\0vide", vide_), n(IN, "normaliser", ob::normaliser_desc), n(IN, "cle", ob::en_cle), n(IN, "puisNu", pr::then_nu), n(IN, "[Symbol.hasInstance]", ob::instance_ordinaire), n(IN, "attendreBloc", pa::attendre), n(IN, "attenteReveillee", pa::reveillee), n(IN, "externaliser", pa::externaliser),
+    n(IN, "agentDemarrer", ag::demarrer), n(IN, "agentDiffuser", ag::diffuser), n(IN, "agentRecevoir", ag::recevoir), n(IN, "agentRapporter", ag::rapporter),
+    n(IN, "agentRapport", ag::rapport), n(IN, "agentDormir", ag::dormir), n(IN, "agentMaintenant", ag::maintenant),
     n(IN, "pile", pile),
     // Temporal.
     n(IN, "intl", crate::temporal::intl), n(IN, "intlTard", crate::temporal::intl_tard), n(IN, "intlFus", crate::temporal::intl_fus), n(IN, "intlIci", crate::temporal::intl_ici), n(IN, "temporal", crate::temporal::charger), n(IN, "fuseau", crate::temporal::fuseau), n(IN, "decalage", crate::temporal::decalage),
@@ -1196,6 +1264,13 @@ fn dormir(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         d = d.min(e.saturating_duration_since(std::time::Instant::now()));
     }
     std::thread::sleep(d);
+    Ok(INDEF)
+}
+/// La valeur attrapée est-elle le signal du `return()` d'un générateur ?
+fn est_retour(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    Ok(bool_v(a(m, b, n, 0) == m.rac[rac::SENT]))
+}
+fn vide_(_: &mut Vm, _: u32, _: u32, _: bool) -> Res {
     Ok(INDEF)
 }
 pub fn numero(nom: &str) -> u32 {
@@ -1267,7 +1342,7 @@ pub fn installer(m: &mut Vm) {
         let s = symbole(m, d, false);
         m.rac[i] = s;
         let n = m.nom(n);
-        m.definir(sy, n, s, CACHEE);
+        m.definir(sy, n, s, CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
     }
     for i in [rac::S_INTERNE, rac::S_CHAMPS, rac::S_PILE] {
         m.rac[i] = symbole(m, INDEF, true);
@@ -1277,6 +1352,12 @@ pub fn installer(m: &mut Vm) {
         m.definir(m.rac[p], m.rac[rac::S_INTERNE], v, CACHEE);
     }
     m.rac[rac::GENERIQUES] = m.objet();
+    let f = m.fonction_native(numero("[Symbol.hasInstance]"));
+    let nom = m.nom("[Symbol.hasInstance]");
+    m.definir(f, m.rac[rac::A_NAME], nom, CACHEE | crate::vm::LECTURE);
+    m.definir(f, m.rac[rac::A_LENGTH], ent(1), CACHEE | crate::vm::LECTURE);
+    m.definir(pf, m.rac[rac::S_INST], f, CACHEE | crate::vm::LECTURE | crate::vm::FIXE);
+    m.rac[rac::INSTANCE_ORDINAIRE] = f;
     let p = m.rac[rac::P_PROMESSE];
     let t = m.nom("then");
     m.rac[rac::THEN] = m.propre(p, t).unwrap();

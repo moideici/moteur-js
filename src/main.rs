@@ -1,4 +1,5 @@
 //! moteur-js [--charger image] fichier.js… [--appeler nom] [--sauver image] [--depot dossier] [--memoire] [--attendre]
+//! [--appels-terminaux]
 use moteur_js::{image, vm::{rac, Vm}};
 use std::path::Path;
 use std::time::Instant;
@@ -50,6 +51,8 @@ fn main() {
             // Hôte de test262 : `$262`.
             "--test262" => m.get_or_insert_with(Vm::new).global_test262(),
             "--strict" => strict = true,
+            // Appels terminaux (désactivés par défaut).
+            "--appels-terminaux" => m.get_or_insert_with(Vm::new).terminaux = true,
             "--module" => module = true,
             "--sans-attente" => m.get_or_insert_with(Vm::new).peut_attendre = false,
             "--memoire" => {
@@ -86,7 +89,7 @@ fn main() {
                 m.depot.iter_mut().for_each(|d| d.ecrire());
                 // La promesse d'un module reste une racine : son rejet est l'échec du fichier.
                 m.rac[rac::HOTE] = if module { p } else { moteur_js::tas::INDEF };
-                m.vider_taches().iter().for_each(|e| println!("{e}"));
+                m.vider_taches_et_attendre().iter().for_each(|e| println!("{e}"));
                 let p = m.rac[rac::HOTE];
                 if let Some((2, v, _)) = moteur_js::promesse::etat(m, p) {
                     echec(m.decrire(v))

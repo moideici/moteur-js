@@ -66,17 +66,19 @@ pub fn last_index_of(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     }
     Ok(ent((0..=(x.len() - y.len()).min(d)).rev().find(|&i| x[i..].starts_with(&y)).map_or(-1, |i| i as i32)))
 }
-fn sans_regex(m: &mut Vm, v: V) -> Rs<()> {
-    if regex_de(m, v).is_some() { Err(m.erreur("TypeError: First argument must not be a regular expression")) } else { Ok(()) }
+fn sans_regex(m: &mut Vm, b: u32, v: V) -> Rs<()> {
+    // `this` est converti avant que l'argument soit examiné (`IsRegExp` peut lever).
+    ce_texte(m, b)?;
+    if m.t.est_objet(v) && est_regex(m, v)? { Err(m.erreur("TypeError: First argument must not be a regular expression")) } else { Ok(()) }
 }
 pub fn includes(m: &mut Vm, b: u32, n: u32, c: bool) -> Res {
     let v = a(m, b, n, 0);
-    sans_regex(m, v)?;
+    sans_regex(m, b, v)?;
     Ok(bool_v(index_of(m, b, n, c)? != ent(-1)))
 }
 pub fn starts_with(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let v = a(m, b, n, 0);
-    sans_regex(m, v)?;
+    sans_regex(m, b, v)?;
     let (s, y, d) = (ce_texte(m, b)?, arg_texte(m, b, n, 0)?, arg_num(m, b, n, 1)?);
     let (d, l, ly) = (d.clamp(0.0, m.t.l(s, 1) as f64) as u32, m.t.l(s, 1), m.t.l(y, 1));
     if d + ly > l {
@@ -90,7 +92,7 @@ pub fn starts_with(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 pub fn ends_with(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let v = a(m, b, n, 0);
-    sans_regex(m, v)?;
+    sans_regex(m, b, v)?;
     let (s, y) = (ce_texte(m, b)?, arg_texte(m, b, n, 0)?);
     let (l, f) = (m.t.l(s, 1), a(m, b, n, 1));
     let f = borne(m, f, l, l)?;
@@ -233,7 +235,8 @@ pub fn normalize(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     use unicode_normalization::UnicodeNormalization;
     let s = ce_texte(m, b)?;
     let f = a(m, b, n, 0);
-    let (s, f) = (m.rust(s), if f == INDEF { "NFC".into() } else { m.rust(f) });
+    let f = if f == INDEF { None } else { Some(m.txt(f)?) };
+    let (s, f) = (m.rust(s), f.map_or_else(|| "NFC".into(), |f| m.rust(f)));
     let r: String = match f.as_str() {
         "NFC" => s.nfc().collect(),
         "NFD" => s.nfd().collect(),
@@ -310,6 +313,9 @@ pub fn sym_texte(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
 }
 pub fn err_texte(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
     let o = m.pl(b);
+    if !m.t.est_objet(o) {
+        return Err(m.erreur("TypeError: Error.prototype.toString requires that 'this' be an Object"));
+    }
     let mut l = [String::new(), String::new()];
     for (i, c) in [rac::A_NAME, rac::A_MESSAGE].into_iter().enumerate() {
         let v = m.lire(o, m.rac[c])?;
@@ -408,13 +414,52 @@ pub fn to_fixed(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = fixe(x, d as usize);
     Ok(m.t.texte(if x == 0.0 { s.trim_start_matches('-') } else { &s }))
 }
+/// `d` décimales en notation à exposant ; à égale distance, vers la plus grande (et non vers le pair).
+fn exposant(x: f64, d: usize) -> String {
+    // Développement exact : un réel n'a jamais plus de 767 chiffres significatifs.
+    let exact = format!("{:.800e}", x.abs());
+    let (mantisse, e) = exact.split_once('e').unwrap();
+    let mut chiffres: Vec<u8> = mantisse.bytes().filter(u8::is_ascii_digit).collect();
+    let mut e: i32 = e.parse().unwrap();
+    let monte = chiffres[d + 1] >= b'5';
+    chiffres.truncate(d + 1);
+    if monte {
+        let mut i = chiffres.len();
+        loop {
+            if i == 0 {
+                chiffres.insert(0, b'1');
+                chiffres.pop();
+                e += 1;
+                break;
+            }
+            i -= 1;
+            if chiffres[i] != b'9' {
+                chiffres[i] += 1;
+                break;
+            }
+            chiffres[i] = b'0';
+        }
+    }
+    let mut r = String::from(if x < 0.0 { "-" } else { "" });
+    r.push(chiffres[0] as char);
+    if d > 0 {
+        r.push('.');
+        r.extend(chiffres[1..].iter().map(|&c| c as char));
+    }
+    format!("{r}e{e}")
+}
 pub fn to_exponential(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let v = ce_nombre(m, b)?;
     let (x, d) = (m.num(v)?, arg_num(m, b, n, 0)?);
     if !x.is_finite() {
         return m.txt(v);
     }
-    let s = if a(m, b, n, 0) == INDEF { format!("{x:e}") } else { format!("{x:.*e}", d.clamp(0.0, 100.0) as usize) };
+    if a(m, b, n, 0) != INDEF && !(0.0..=100.0).contains(&d) {
+        return Err(m.erreur("RangeError: toExponential() argument must be between 0 and 100"));
+    }
+    // `-0` s'écrit comme `0`.
+    let x = x + 0.0;
+    let s = if a(m, b, n, 0) == INDEF { format!("{x:e}") } else { exposant(x, d as usize) };
     Ok(m.t.texte(&if s.contains("e-") { s } else { s.replace('e', "e+") }))
 }
 pub fn to_precision(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
@@ -427,7 +472,8 @@ pub fn to_precision(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         return Err(m.erreur("RangeError: toPrecision() argument must be between 1 and 100"));
     }
     let p = p as i32;
-    let s = format!("{x:.*e}", p as usize - 1);
+    let x = x + 0.0;
+    let s = exposant(x, p as usize - 1);
     let e: i32 = s.split('e').nth(1).unwrap().parse().unwrap();
     let r = if e < -6 || e >= p { if e < 0 { s } else { s.replace('e', "e+") } } else { fixe(x, (p - 1 - e) as usize) };
     Ok(m.t.texte(&r))
@@ -666,7 +712,7 @@ pub fn regex_neuve(m: &mut Vm, src: V, dr: V) -> Res {
     let o = m.objet_de(f);
     m.definir(o, m.rac[rac::S_INTERNE], c, CACHEE);
     let l = m.nom(LAST);
-    m.definir(o, l, ent(0), CACHEE);
+    m.definir(o, l, ent(0), CACHEE | crate::vm::FIXE);
     Ok(o)
 }
 fn regex_de(m: &mut Vm, o: V) -> Option<R> {
@@ -712,6 +758,41 @@ pub fn regex_ctor(m: &mut Vm, b: u32, n: u32, neuf: bool) -> Res {
     compilee(m, c)?;
     Ok(o)
 }
+/// Le motif sans `\A`, `\z` ni `\Z` ; `None` s'il n'en a pas (hors des classes).
+fn bornes(s: &str) -> Option<String> {
+    let mut r = String::with_capacity(s.len());
+    let (mut classe, mut vu) = (0, false);
+    let mut l = s.chars();
+    while let Some(c) = l.next() {
+        match c {
+            '\\' => {
+                let x = l.next();
+                let par = match x {
+                    Some('A') if classe == 0 => Some(r"(?<![\s\S])"),
+                    Some('z') if classe == 0 => Some(r"(?![\s\S])"),
+                    Some('Z') if classe == 0 => Some(r"(?=(?:\r\n|[\n\r\u2028\u2029])?(?![\s\S]))"),
+                    _ => None,
+                };
+                match par {
+                    Some(p) => {
+                        r.push_str(p);
+                        vu = true;
+                    }
+                    None => {
+                        r.push('\\');
+                        r.extend(x);
+                    }
+                }
+                continue;
+            }
+            '[' => classe += 1,
+            ']' if classe > 0 => classe -= 1,
+            _ => {}
+        }
+        r.push(c);
+    }
+    vu.then_some(r)
+}
 fn compilee(m: &mut Vm, c: R) -> Rs<Rc<regress::Regex>> {
     let j = ent(m.jeton as i32 & 0x3fff_ffff);
     if m.t.l(c, 5) == j {
@@ -727,10 +808,17 @@ fn compilee(m: &mut Vm, c: R) -> Rs<Rc<regress::Regex>> {
                 let e = format!("SyntaxError: Invalid flags supplied to RegExp constructor '{d}'");
                 return Err(m.erreur(&e));
             }
+            // `\A`, `\z` et `\Z` (début et fin du texte entier), réécrits en assertions que les deux
+            // analyseurs connaissent.
+            let reecrit = d.contains(['u', 'v']).then(|| bornes(s)).flatten();
+            let (s0, s, u) = match &reecrit {
+                Some(r) => (s.as_str(), r.as_str(), r.encode_utf16().collect()),
+                None => (s.as_str(), s.as_str(), u.clone()),
+            };
             // La grammaire de la norme est plus stricte que ce que `regress` accepte.
             let al = oxc_allocator::Allocator::default();
             if let Err(e) = oxc_regular_expression::LiteralParser::new(&al, s, Some(d), Default::default()).parse() {
-                let e = format!("SyntaxError: Invalid regular expression: /{s}/{d}: {e}");
+                let e = format!("SyntaxError: Invalid regular expression: /{s0}/{d}: {e}");
                 return Err(m.erreur(&e));
             }
             let f = regress::Flags::new(d.chars().filter(|c| "imsuv".contains(*c)).map(|c| c as u32));
@@ -844,14 +932,14 @@ fn essayer(m: &mut Vm, o: V, c: R, s: R) -> Rs<Option<Prise>> {
 fn part(m: &mut Vm, s: R, p: Option<(usize, usize)>) -> V {
     p.map_or(INDEF, |(d, f)| sous_texte(m, s, d as u32, f as u32))
 }
-fn groupes(m: &mut Vm, s: R, p: &Prise) -> V {
+fn groupes(m: &mut Vm, p: &Prise, mut part: impl FnMut(&mut Vm, Option<(usize, usize)>) -> V) -> V {
     if p.noms.is_empty() {
         return INDEF;
     }
     let f = m.forme_racine(NUL, 4);
     let o = m.objet_de(f);
     for (n, x) in &p.noms {
-        let (c, v) = (m.nom(n), part(m, s, *x));
+        let (c, v) = (m.nom(n), part(m, *x));
         if v != INDEF || m.propre(o, c).is_none() {
             m.definir(o, c, v, 0);
         }
@@ -866,25 +954,29 @@ fn resultat(m: &mut Vm, s: R, p: &Prise, positions: bool) -> R {
         let v = part(m, s, *x);
         m.pousser(t, v);
     }
-    let g = groupes(m, s, p);
+    let g = groupes(m, &p, |m, x| part(m, s, x));
     for (n, v) in [("index", ent(p.d as i32)), ("input", s), ("groups", g)] {
         let c = m.nom(n);
         m.definir(t, c, v, 0);
     }
     if positions {
+        let paire = |m: &mut Vm, x: Option<(usize, usize)>| match x {
+            Some((d, f)) => {
+                let v = m.tableau(2);
+                m.pousser(v, ent(d as i32));
+                m.pousser(v, ent(f as i32));
+                v
+            }
+            None => INDEF,
+        };
         let i = m.tableau(0);
         for x in std::iter::once(&Some((p.d, p.f))).chain(&p.l) {
-            let v = match x {
-                Some((d, f)) => {
-                    let v = m.tableau(2);
-                    m.pousser(v, ent(*d as i32));
-                    m.pousser(v, ent(*f as i32));
-                    v
-                }
-                None => INDEF,
-            };
+            let v = paire(m, *x);
             m.pousser(i, v);
         }
+        let g = groupes(m, p, paire);
+        let c = m.nom("groups");
+        m.definir(i, c, g, 0);
         let c = m.nom("indices");
         m.definir(t, c, i, 0);
     }
@@ -1219,7 +1311,7 @@ fn remplacer(m: &mut Vm, b: u32, n: u32, tous: bool) -> Res {
                 l.push(part(m, s, *x));
             }
             l.extend([ent(p.d as i32), s]);
-            let g = groupes(m, s, p);
+            let g = groupes(m, &p, |m, x| part(m, s, x));
             if g != INDEF {
                 l.push(g);
             }
@@ -1336,6 +1428,8 @@ pub fn split(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = ce_texte(m, b)?;
     let (x, max) = (a(m, b, n, 0), a(m, b, n, 1));
     let max = if max == INDEF { u32::MAX } else { Vm::i32_de(m.num(max)?) as u32 };
+    // Le séparateur est converti (une seule fois) avant que la limite soit examinée.
+    let x = if x == INDEF || regex_de(m, x).is_some() { x } else { m.txt(x)? };
     let t = m.tableau(0);
     if max == 0 {
         return Ok(t);
@@ -1457,7 +1551,18 @@ fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
     if m.t.est(v, k::OBJ) {
         if let Some(x) = m.propre(v, m.rac[rac::S_INTERNE]) {
             let p = m.proto_de(v);
-            if [rac::P_TXT, rac::P_NUM, rac::P_BOOL, rac::P_BIG].iter().any(|&i| m.rac[i] == p) {
+            // `JSON.rawJSON` : son texte, tel quel.
+            if p == NUL && m.t.est_texte(x) {
+                e.o.push_str(&m.rust(x));
+                return Ok(true);
+            }
+            // Un nombre ou un texte emballé est reconverti, ce qui peut appeler la page.
+            if m.rac[rac::P_NUM] == p {
+                let y = m.num(v)?;
+                v = m.t.nombre(y);
+            } else if m.rac[rac::P_TXT] == p {
+                v = m.txt(v)?;
+            } else if m.rac[rac::P_BOOL] == p || m.rac[rac::P_BIG] == p {
                 v = x;
             }
         }
@@ -1539,11 +1644,40 @@ fn json(m: &mut Vm, e: &mut Ecrit, tenant: V, cle: V, v: V) -> Rs<bool> {
 }
 pub fn json_stringify(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (v, f, r) = (a(m, b, n, 0), a(m, b, n, 1), a(m, b, n, 2));
+    let mut r = r;
+    // `space` emballé : converti comme une valeur ordinaire.
+    if m.t.est(r, k::OBJ) && m.propre(r, m.rac[rac::S_INTERNE]).is_some() {
+        let p = m.proto_de(r);
+        if m.rac[rac::P_NUM] == p {
+            let y = m.num(r)?;
+            r = m.t.nombre(y);
+        } else if m.rac[rac::P_TXT] == p {
+            r = m.txt(r)?;
+        }
+    }
     let retrait = if m.t.est_texte(r) { m.rust(r).chars().take(10).collect() } else if m.reel_de(r).is_some() { " ".repeat(m.num(r)?.clamp(0.0, 10.0) as usize) } else { String::new() };
-    let cles = if m.t.est(f, k::TAB) {
+    let mut x = f;
+    while m.t.est(x, k::PROXY) {
+        x = m.proxy(x)?.0;
+    }
+    let cles = if m.t.est(x, k::TAB) && m.t.l(x, 0) & ARGS == 0 {
         let mut l = vec![];
-        for i in 0..m.t.l(f, 4) {
-            let c = m.cle(m.el(f, i))?;
+        let long = m.lire(f, m.rac[rac::A_LENGTH])?;
+        let long = m.num(long)?.max(0.0).min(1e7) as u32;
+        for i in 0..long {
+            let c = m.txt_ent(i as i32);
+            let c = m.t.atome(c);
+            let v = m.lire(f, c)?;
+            // Seuls les textes et les nombres, emballés ou non, désignent une clé.
+            let emballe = m.t.est(v, k::OBJ) && m.propre(v, m.rac[rac::S_INTERNE]).is_some() && [rac::P_TXT, rac::P_NUM].contains(&{
+                let p = m.proto_de(v);
+                if m.rac[rac::P_TXT] == p { rac::P_TXT } else if m.rac[rac::P_NUM] == p { rac::P_NUM } else { 0 }
+            });
+            if !(m.t.est_texte(v) || m.reel_de(v).is_some() || emballe) {
+                continue;
+            }
+            let v = m.txt(v)?;
+            let c = m.cle(v)?;
             if !l.contains(&c) {
                 l.push(c);
             }
@@ -1745,22 +1879,8 @@ pub fn json_parse(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     if !m.appelable(f) {
         return Ok(v);
     }
-    fn revoir(m: &mut Vm, tenant: V, cle: R, f: V) -> Res {
-        let v = m.lire(tenant, cle)?;
-        if m.t.est_objet(v) {
-            for c in objets::cles_de(m, v, false)? {
-                let x = revoir(m, v, c, f)?;
-                if x == INDEF {
-                    objets::effacer(m, v, c)?;
-                } else {
-                    m.ecrire(v, c, x)?;
-                }
-            }
-        }
-        m.appeler(f, tenant, &[cle, v])
-    }
-    let t = m.objet();
-    let vide = m.rac[rac::T_VIDE];
-    m.definir(t, vide, v, 0);
-    revoir(m, t, vide, f)
+    // La révision (avec la source de chaque valeur) est écrite dans `base.js`.
+    let texte = arg_texte(m, b, n, 0)?;
+    let revivre = m.rac[rac::REVIVRE];
+    m.appeler(revivre, INDEF, &[texte, f])
 }

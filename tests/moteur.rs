@@ -25,7 +25,7 @@ fn temp(n: &str, s: &str) -> String {
 
 #[test]
 fn comme_node() {
-    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses", "bigint", "evaluer", "perce", "fonctions", "creux", "entiers", "tampons"] {
+    for c in ["langage", "zeros", "sorties", "bibli", "langage2", "promesses", "bigint", "evaluer", "perce", "fonctions", "creux", "entiers", "tampons", "ressources", "terminaux"] {
         let att = std::fs::read_to_string(ici(&format!("tests/cas/{c}.txt"))).unwrap();
         let f = ici(&format!("tests/cas/{c}.js"));
         assert_eq!(lancer(&[&f]).0, att, "{c}");
@@ -47,6 +47,20 @@ fn comme_node() {
         assert_eq!(lancer(&["--depot", &d, &f]).0, att, "{c}, dépôt abîmé");
         std::fs::remove_dir_all(&d).ok();
     }
+}
+
+#[test]
+fn agents() {
+    let att = std::fs::read_to_string(ici("tests/cas/agents.txt")).unwrap();
+    assert_eq!(lancer(&["--test262", &ici("tests/cas/agents.js")]).0, att);
+}
+
+/// L'option des appels terminaux ne vaut que si on la demande.
+#[test]
+fn appels_terminaux_en_option() {
+    let f = temp("terminaux.js", "\"use strict\"; function f(n) { return n ? f(n - 1) : 'fin' } print(f(100000));");
+    assert!(!lancer(&[&f]).1);
+    assert_eq!(lancer(&["--appels-terminaux", &f]).0, "fin\n");
 }
 
 /// Le chemin rapide s'enchaîne par appels terminaux : la pile ne doit pas grandir avec le nombre d'instructions.

@@ -25,6 +25,9 @@ pub fn symbole_cache(m: &mut Vm) -> R {
 }
 pub fn cle_de_symbole(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (s, l) = (a(m, b, n, 0), m.rac[rac::SYMS]);
+    if !m.t.est(s, k::SYM) {
+        return Err(m.erreur("TypeError: Symbol.keyFor requires a symbol"));
+    }
     Ok(if (0..m.t.l(l, 1) as usize).any(|i| m.t.l(l, 2 + i) == s) { m.t.l(s, 2) } else { INDEF })
 }
 
@@ -71,8 +74,10 @@ fn lister(m: &mut Vm, o: V) -> Vec<(R, u32)> {
     }
     if m.t.est(o, k::FON) {
         for i in [rac::A_LENGTH, rac::A_NAME, rac::A_PROTOTYPE] {
-            if m.speciale(o, m.rac[i]).is_some() {
-                l.push((m.rac[i], CACHEE));
+            // Passée dans la forme, elle y a ses droits.
+            if m.case(m.t.l(o, 1), m.rac[i]).is_none() && m.speciale(o, m.rac[i]).is_some() {
+                // `prototype` n'est pas configurable.
+                l.push((m.rac[i], CACHEE | if i == rac::A_PROTOTYPE { FIXE } else { 0 }));
             }
         }
     }
@@ -309,6 +314,11 @@ fn normaliser(m: &mut Vm, d: V) -> Rs<V> {
     }
     Ok(o)
 }
+/// `ToPropertyDescriptor` puis sa remise en objet, pour `Object.defineProperties`.
+pub fn normaliser_desc(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let d = a(m, b, n, 0);
+    normaliser(m, d)
+}
 /// Après un piège `defineProperty` qui a dit oui.
 fn verifier_definition(m: &mut Vm, cible: V, c: R, d: V) -> Rs<()> {
     let t = descripteur(m, cible, c)?;
@@ -353,6 +363,9 @@ fn lire_desc(m: &mut Vm, d: V, avant: Option<(V, u32)>) -> Rs<(V, u32)> {
     }
     let (g, s, v) = (champ(m, d, "get")?, champ(m, d, "set")?, champ(m, d, "value")?);
     if g.is_some() || s.is_some() {
+        if v.is_some() || champ(m, d, "writable")?.is_some() {
+            return Err(m.erreur("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+        }
         for f in [g, s].into_iter().flatten() {
             if f != INDEF && !m.appelable(f) {
                 return Err(m.erreur("TypeError: Getter must be a function"));
@@ -366,6 +379,11 @@ fn lire_desc(m: &mut Vm, d: V, avant: Option<(V, u32)>) -> Rs<(V, u32)> {
         (None, Some((p, x))) if x & ACCES != 0 && champ(m, d, "writable")?.is_none() => Ok((p, dr & !LECTURE | ACCES)),
         // `writable` seul change un accesseur en donnée.
         (None, Some((_, x))) if x & ACCES != 0 => Ok((INDEF, dr)),
+        // Un accesseur qui devient une donnée repart des droits par défaut.
+        (v, Some((_, x))) if x & ACCES != 0 => {
+            let dr = if champ(m, d, "writable")?.is_none() { dr | LECTURE } else { dr };
+            Ok((v.unwrap_or(INDEF), dr))
+        }
         (v, _) => Ok((v.or(avant.map(|x| x.0)).unwrap_or(INDEF), dr)),
     }
 }
@@ -417,7 +435,7 @@ fn poser_desc(m: &mut Vm, o: V, c: R, d: V) -> Rs<bool> {
     }
     match avant {
         Some((w, x)) if x & FIXE != 0 => {
-            let meme = if x & dr & ACCES != 0 { m.t.l(v, 2) == m.t.l(w, 2) && m.t.l(v, 3) == m.t.l(w, 3) } else { m.strict(v, w) };
+            let meme = if x & dr & ACCES != 0 { m.t.l(v, 2) == m.t.l(w, 2) && m.t.l(v, 3) == m.t.l(w, 3) } else { meme_valeur(m, v, w) };
             let ecrit = x & (LECTURE | ACCES) == 0 && dr & ACCES == 0;
             if (dr ^ x) & !LECTURE != 0 || (x & LECTURE != 0 && dr & LECTURE == 0) || (!meme && !ecrit) {
                 return Ok(false);
@@ -607,13 +625,24 @@ pub fn instance_de(m: &mut Vm, o: V, f: V) -> Rs<bool> {
         return Err(m.erreur("TypeError: Right-hand side of 'instanceof' is not callable"));
     }
     let h = m.lire(f, m.rac[rac::S_INST])?;
-    if !matches!(h, INDEF | NUL) {
+    if !matches!(h, INDEF | NUL) && h != m.rac[rac::INSTANCE_ORDINAIRE] {
         let r = m.appeler(h, f, &[o])?;
         return Ok(m.vrai(r));
     }
     if !m.appelable(f) {
         return Err(m.erreur("TypeError: Right-hand side of 'instanceof' is not callable"));
     }
+    ordinaire(m, o, f)
+}
+/// `Function.prototype[Symbol.hasInstance]`
+pub fn instance_ordinaire(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let (f, o) = (m.pl(b), a(m, b, n, 0));
+    if !m.appelable(f) {
+        return Ok(FAUX);
+    }
+    Ok(bool_v(ordinaire(m, o, f)?))
+}
+fn ordinaire(m: &mut Vm, o: V, f: V) -> Rs<bool> {
     if m.t.est(f, k::FON) && est_ent(m.t.l(f, 3)) {
         let d = m.t.l(f, 4);
         if val_ent(m.t.l(f, 3)) as u32 == numero("\0liee") {
@@ -944,6 +973,20 @@ pub fn ctor(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 fn non_nul(m: &mut Vm, o: V) -> Rs<()> {
     if matches!(o, INDEF | NUL) { Err(m.erreur("TypeError: Cannot convert undefined or null to object")) } else { Ok(()) }
 }
+fn vers_objet(m: &mut Vm, o: V) -> Res {
+    non_nul(m, o)?;
+    Ok(if m.t.est_objet(o) { o } else { emballer(m, o) })
+}
+/// `Object.prototype.valueOf`
+pub fn en_objet(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
+    let o = m.pl(b);
+    vers_objet(m, o)
+}
+/// `N.cle(v)` : `ToPropertyKey`.
+pub fn en_cle(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let v = a(m, b, n, 0);
+    m.cle(v)
+}
 fn liste(m: &mut Vm, l: &[V]) -> R {
     let t = m.tableau(l.len() as u32);
     l.iter().for_each(|&c| m.pousser(t, c));
@@ -963,25 +1006,33 @@ pub fn keys(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let l = cles_de(m, o, false)?;
     Ok(liste(m, &l))
 }
+/// Clés textuelles puis, une à une, celles qui sont encore propres et énumérables au moment de les lire
+/// (un accesseur peut en retirer en route).
+fn parcourir(m: &mut Vm, o: V, mut f: impl FnMut(&mut Vm, R, V)) -> Rs<()> {
+    let cles = if m.t.est(o, k::PROXY) { cles_propres(m, o)? } else { lister(m, o).into_iter().map(|x| x.0).collect() };
+    for c in cles {
+        if m.t.sorte(c) != k::SYM && descripteur(m, o, c)?.is_some_and(|d| d.1 & CACHEE == 0) {
+            let v = m.lire(o, c)?;
+            f(m, c, v);
+        }
+    }
+    Ok(())
+}
 pub fn values(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let o = a(m, b, n, 0);
-    non_nul(m, o)?;
+    let o = vers_objet(m, o)?;
     let t = m.tableau(0);
-    for c in cles_de(m, o, false)? {
-        let v = m.lire(o, c)?;
-        m.pousser(t, v);
-    }
+    parcourir(m, o, |m, _, v| m.pousser(t, v))?;
     Ok(t)
 }
 pub fn entries(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let o = a(m, b, n, 0);
-    non_nul(m, o)?;
+    let o = vers_objet(m, o)?;
     let t = m.tableau(0);
-    for c in cles_de(m, o, false)? {
-        let v = m.lire(o, c)?;
+    parcourir(m, o, |m, c, v| {
         let v = paire(m, c, v);
         m.pousser(t, v);
-    }
+    })?;
     Ok(t)
 }
 pub fn noms(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
@@ -1017,10 +1068,13 @@ pub fn is(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 pub fn assign(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let o = a(m, b, n, 0);
-    non_nul(m, o)?;
+    let o = vers_objet(m, o)?;
     for i in 1..n {
         let x = m.pl(b + 1 + i);
-        copier_props(m, o, x)?;
+        if !matches!(x, INDEF | NUL) {
+            let x = vers_objet(m, x)?;
+            copier_props(m, o, x)?;
+        }
     }
     Ok(o)
 }
@@ -1033,8 +1087,14 @@ pub fn create(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let f = m.forme_racine(p, 4);
     let o = m.objet_de(f);
     if d != INDEF {
+        // Comme `defineProperties` : tous les descripteurs sont lus avant que le premier soit posé.
+        let d = vers_objet(m, d)?;
+        let mut lus = vec![];
         for c in cles_enum(m, d)? {
             let x = m.lire(d, c)?;
+            lus.push((c, normaliser(m, x)?));
+        }
+        for (c, x) in lus {
             poser_desc(m, o, c, x)?;
         }
     }
@@ -1066,13 +1126,15 @@ fn nouveau_proto(m: &mut Vm, o: V, p: V) -> Rs<bool> {
     if !m.t.est_objet(o) || m.proto_de(o) == p {
         return Ok(true);
     }
-    if m.t.l(o, 0) & INEXT != 0 {
+    // Le prototype d'`Object.prototype` ne change pas.
+    if m.t.l(o, 0) & INEXT != 0 || o == m.rac[rac::P_OBJ] {
         return Ok(false);
     }
+    // La recherche d'un cycle s'arrête à un Proxy, dont le prototype est calculé.
     let mut x = p;
-    while est_ref(x) && x != 0 {
+    while est_ref(x) && x != 0 && !m.t.est(x, k::PROXY) {
         if x == o {
-            return Err(m.erreur("TypeError: Cyclic __proto__ value"));
+            return Ok(false);
         }
         x = m.proto_de(x);
     }
@@ -1169,6 +1231,17 @@ fn bloquer(m: &mut Vm, b: u32, n: u32, niveau: u8) -> Res {
         }
         if niveau > 0 && vues::longueur(m, x).unwrap_or(0) > 0 {
             return Err(m.erreur("TypeError: Cannot freeze or seal array buffer views with elements"));
+        }
+    }
+    // `name` et `length` d'une fonction n'existent qu'à la demande : les poser avant de les verrouiller.
+    if niveau > 0 && m.t.est(x, k::FON) {
+        m.poser_nom_longueur(x);
+        // De même `prototype`, gardé à part tant que ses droits sont ceux d'origine.
+        let c = m.rac[rac::A_PROTOTYPE];
+        if let Some((v, dr)) = descripteur(m, x, c)? {
+            if m.speciale(x, c).is_some() {
+                m.redefinir(x, c, v, dr | FIXE | if niveau == 2 { LECTURE } else { 0 });
+            }
         }
     }
     // Scellé ou gelé, un objet `arguments` doit verrouiller aussi sa longueur.
@@ -1295,11 +1368,14 @@ pub fn has_own(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 pub fn has_own_(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (o, c) = (m.pl(b), a(m, b, n, 0));
+    // La clé est convertie avant que `this` soit examiné.
+    let c = m.cle(c)?;
     propre(m, o, c)
 }
 pub fn enumerable(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (o, c) = (m.pl(b), a(m, b, n, 0));
     let c = m.cle(c)?;
+    let o = vers_objet(m, o)?;
     Ok(bool_v(descripteur(m, o, c)?.is_some_and(|d| d.1 & CACHEE == 0)))
 }
 pub fn est_proto(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
@@ -1307,8 +1383,9 @@ pub fn est_proto(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     if !m.t.est_objet(o) {
         return Ok(FAUX);
     }
+    let p = vers_objet(m, p)?;
     loop {
-        o = m.proto_de(o);
+        o = proto_vu(m, o)?;
         if !est_ref(o) || o == 0 {
             return Ok(FAUX);
         }
@@ -1336,7 +1413,8 @@ pub fn to_string(m: &mut Vm, b: u32, _: u32, _: bool) -> Res {
         }
         if m.t.est(p, k::TAB) {
             s = if m.t.l(p, 0) & ARGS != 0 { "Arguments" } else { "Array" }.into();
-        } else if m.t.est(p, k::OBJ) {
+        } else if m.t.est(p, k::OBJ) && ![rac::P_ERR, rac::P_DATE, rac::P_REGEX].iter().any(|&i| m.rac[i] == p) && !(0..6).any(|i| m.rac[rac::P_ERRS + i] == p) {
+            // Les prototypes eux-mêmes ne sont ni des erreurs, ni des dates, ni des expressions.
             while est_ref(p) && p != 0 {
                 for (i, n) in [(rac::P_ERR, "Error"), (rac::P_DATE, "Date"), (rac::P_REGEX, "RegExp"), (rac::P_TXT, "String"), (rac::P_NUM, "Number"), (rac::P_BOOL, "Boolean")] {
                     if p == m.rac[i] {
@@ -1507,6 +1585,8 @@ pub fn racine(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let s = a(m, b, n, 0);
     let i = match m.rust(s).as_str() {
         "tableau" => rac::ITER_TAB,
+        "ressources" => rac::RESSOURCES,
+        "attentes" => rac::ATTENTES,
         "unscopables" => rac::S_UNSCOPABLES,
         "lanceur" => rac::LANCEUR,
         "map" => rac::ITER_MAP,
@@ -1514,6 +1594,10 @@ pub fn racine(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         "generiques" => rac::GENERIQUES,
         "agen" => rac::AIDE_AGEN,
         "gen" => rac::P_GEN,
+        "agenproto" => rac::P_AGEN,
+        "revivre" => rac::REVIVRE,
+        "Promise" => rac::F_PROMESSE,
+        "puisEspece" => rac::PUIS_ESPECE,
         "promesse" => rac::P_PROMESSE,
         "date" => rac::P_DATE,
         // Le prototype donné devient la forme des fonctions de cette sorte.

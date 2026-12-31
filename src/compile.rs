@@ -12,12 +12,20 @@ use oxc_syntax::scope::ScopeId;
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod ressources;
+mod terminaux;
+use ressources::{declarees, sorte};
+
 type E<T = ()> = Result<T, String>;
 type Rg = u16;
 
 /// Table des variables globales, partagée entre les scripts.
 pub trait Globales {
     fn index(&mut self, nom: &str) -> u32;
+    /// Appels terminaux demandés pour tout le code (option), sans directive.
+    fn appels_terminaux(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +68,8 @@ pub struct Module {
 /// `finally` en attente : recopié à chaque sortie du bloc qu'il protège.
 #[derive(Clone, Copy)]
 struct Final<'a> {
+    /// Libérer les ressources de `iter` (`true` : en attendant).
+    jetable: Option<bool>,
     /// `None` : fermer l'itérateur `iter`.
     bloc: Option<&'a BlockStatement<'a>>,
     iter: Rg,
@@ -88,6 +98,8 @@ struct Boucle {
 }
 struct Cadre<'a> {
     finals: Vec<Final<'a>>,
+    /// Registre où les `using` en cours notent leurs ressources.
+    ressource: Rg,
     f: Fonction,
     libre: Rg,
     /// Dernière instruction visée par un saut : rien ne se combine avec ce qui la précède.
@@ -174,12 +186,14 @@ struct Comp<'a, 'g> {
     chaines: Vec<Vec<usize>>,
     /// Classes ouvertes : identité et noms privés.
     /// Noms privés visibles, classe par classe.
-    classes: Vec<Vec<(String, Prive)>>,
+    classes: Vec<Vec<(String, Prive, Option<&'static str>)>>,
     /// Contexte de l'eval direct en cours de compilation.
     eval: Contexte,
     en_eval: bool,
     /// `new.target` de l'appelant d'un eval direct.
     cible: Option<Rg>,
+    /// Appels terminaux demandés pour le code en cours (voir `terminaux`).
+    terminaux: bool,
     /// Drapeaux de la prochaine fonction ; `champs` : elle commence par initialiser ceux de l'objet.
     extra: u32,
     champs: bool,
@@ -369,7 +383,8 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
             tot.insert(s);
         }
     }
-    let mut c = Comp { sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let terminaux = g.appels_terminaux() || terminaux::demandes(&prog.directives);
+    let mut c = Comp { terminaux, sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -378,7 +393,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
         c.externes.entry(nom.clone()).or_insert((niveaux - remonte, *rang));
     }
     if eval.is_some() {
-        let p = c.externes.iter().filter_map(|(n, &(niveau, rang))| Some((n.strip_prefix('#')?.to_string(), Prive::Ctx(niveau, rang)))).collect();
+        let p = c.externes.iter().filter_map(|(n, &(niveau, rang))| Some((n.strip_prefix('#')?.to_string(), Prive::Ctx(niveau, rang), None))).collect();
         c.classes.push(p);
     }
     if let Some(m) = module {
@@ -679,7 +694,7 @@ impl<'a> Comp<'a, '_> {
         let mut f = vide(nom, (source.0 + self.decalage, source.1 + self.decalage));
         f.params = params;
         f.registres = params + 1;
-        self.c.push(Cadre { finals: vec![], f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
+        self.c.push(Cadre { finals: vec![], ressource: 0, f, libre: params + 1, cible: 0, ctx, boucles: vec![], essais: 0, arguments: None, locaux: vec![], constantes: FxHashMap::default(), partages: Default::default(), gen: false, asy: false, fleche: false, derive: false, champ: false, en_params: false, params_arguments: false, nouv_cible: None, valeur: None, long: self.longues.contains(&source.0) });
     }
     fn h(&mut self) -> &mut Cadre<'a> {
         self.c.last_mut().unwrap()
@@ -1208,8 +1223,12 @@ impl<'a> Comp<'a, '_> {
             self.avec.push((l, Some(scope), true));
         }
         if let Some(e) = expr {
-            let r = self.expr(e)?;
-            self.rendre(Some(r));
+            if self.en_queue() {
+                self.retour_terminal(e)?;
+            } else {
+                let r = self.expr(e)?;
+                self.rendre(Some(r));
+            }
         } else {
             self.corps(corps)?;
             self.rendre(None);
@@ -1270,13 +1289,21 @@ impl<'a> Comp<'a, '_> {
                 self.h().libre = sauve;
             }
         }
-        l.iter().try_for_each(|s| self.instr(s))
+        match declarees(l) {
+            None => l.iter().try_for_each(|s| self.instr(s)),
+            Some(attend) => self.proteger(attend, |c| l.iter().try_for_each(|s| c.instr(s))),
+        }
     }
     fn fn_expr(&mut self, f: &'a Function<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
         let propre = if f.is_expression() { f.id.as_ref().and_then(|i| i.symbol_id.get()) } else { None };
         let propre = propre.filter(|&s| self.sc.get_resolved_references(s).next().is_some());
         self.soi.extend(propre);
-        self.fonction(nom, f.scope_id.get().unwrap(), &f.params, &f.body.as_ref().ok_or("sans corps")?.statements, None, false, propre, f.span, (f.generator, f.r#async), d)
+        let corps = f.body.as_ref().ok_or("sans corps")?;
+        let avant = self.terminaux;
+        self.terminaux |= terminaux::demandes(&corps.directives);
+        let r = self.fonction(nom, f.scope_id.get().unwrap(), &f.params, &corps.statements, None, false, propre, f.span, (f.generator, f.r#async), d);
+        self.terminaux = avant;
+        r
     }
 
     /// Méthode : son texte commence à son nom (ou `async`, `*`, `get`), `static` non compris.
@@ -1502,6 +1529,26 @@ impl<'a> Comp<'a, '_> {
             garde = Some(self.emet(Op::Essayer, 0, 0, 0));
             self.h().essais += 1;
         }
+        match declarees(&prog.body) {
+            None => self.corps_module(prog)?,
+            Some(attend) => self.proteger(attend, |c| c.corps_module(prog))?,
+        }
+        self.rendre(None);
+        if let Some(g) = garde {
+            self.poser(vec![g])?;
+            let r = self.reg();
+            self.emet(Op::Attrape, r, 0, 0);
+            self.emet(Op::AsyncRejeter, r, 0, 0);
+        }
+        let f = self.c.pop().unwrap().f;
+        self.p.fonctions[num] = f;
+        let d = self.reg();
+        let k = self.constante(Constante::Fonction(num));
+        self.emet32(Op::Fermeture, d, k);
+        self.emet(Op::Rendre, d, 0, 0);
+        Ok(())
+    }
+    fn corps_module(&mut self, prog: &'a Program<'a>) -> E {
         for st in &prog.body {
             let sauve = self.h().libre;
             match st {
@@ -1531,19 +1578,6 @@ impl<'a> Comp<'a, '_> {
                 self.h().libre = sauve;
             }
         }
-        self.rendre(None);
-        if let Some(g) = garde {
-            self.poser(vec![g])?;
-            let r = self.reg();
-            self.emet(Op::Attrape, r, 0, 0);
-            self.emet(Op::AsyncRejeter, r, 0, 0);
-        }
-        let f = self.c.pop().unwrap().f;
-        self.p.fonctions[num] = f;
-        let d = self.reg();
-        let k = self.constante(Constante::Fonction(num));
-        self.emet32(Op::Fermeture, d, k);
-        self.emet(Op::Rendre, d, 0, 0);
         Ok(())
     }
     fn declaration_classe(&mut self, c: &'a Class<'a>) -> E {
@@ -1607,6 +1641,7 @@ impl<'a> Comp<'a, '_> {
                 }
             }
             Statement::ReturnStatement(r) => match &r.argument {
+                Some(e) if self.en_queue() => self.retour_terminal(e)?,
                 Some(e) => {
                     let mut r = self.expr(e)?;
                     if !self.h().finals.is_empty() {
@@ -1624,43 +1659,14 @@ impl<'a> Comp<'a, '_> {
             },
             Statement::ForStatement(f) => {
                 let o = self.declarer(f.scope_id.get(), &[]);
-                match &f.init {
-                    Some(ForStatementInit::VariableDeclaration(v)) => self.variables(v)?,
-                    Some(e) => {
-                        self.effet(e.to_expression())?;
-                    }
-                    None => {}
-                }
-                let sauve = self.h().libre;
-                let mut fin = match &f.test {
-                    Some(t) => self.condition(t, false)?,
-                    None => vec![],
+                let attend = match &f.init {
+                    Some(ForStatementInit::VariableDeclaration(v)) => sorte(v),
+                    _ => None,
                 };
-                self.entrer(etiq, true);
-                let debut = self.ici();
-                self.instr(&f.body)?;
-                let b = self.h().boucles.pop().unwrap();
-                self.poser(b.reprises)?;
-                if o {
-                    self.emet(Op::CopierCtx, 0, 0, 0);
+                match attend {
+                    None => self.boucle_for(f, o, etiq)?,
+                    Some(attend) => self.proteger(attend, |c| c.boucle_for(f, o, etiq))?,
                 }
-                if let Some(u) = &f.update {
-                    self.effet(u)?;
-                }
-                self.h().libre = sauve;
-                // Test répété en bas : un seul saut par tour.
-                match &f.test {
-                    Some(t) => {
-                        let l = self.condition(t, true)?;
-                        l.into_iter().try_for_each(|i| self.viser(i, debut))?;
-                    }
-                    None => {
-                        let j = self.emet(Op::Saut, 0, 0, 0);
-                        self.viser(j, debut)?;
-                    }
-                }
-                fin.extend(b.sorties);
-                self.poser(fin)?;
                 self.fermer(o);
             }
             Statement::WhileStatement(w) => {
@@ -1772,7 +1778,7 @@ impl<'a> Comp<'a, '_> {
                 let c = self.h();
                 let (ctx, essais) = (c.ctx, c.essais);
                 c.essais += 1;
-                c.finals.push(Final { bloc: Some(fin), iter: 0, ctx, essais });
+                c.finals.push(Final { bloc: Some(fin), iter: 0, ctx, essais, jetable: None });
                 if t.handler.is_some() {
                     self.essai(t)?;
                 } else {
@@ -1794,6 +1800,47 @@ impl<'a> Comp<'a, '_> {
             }
             _ => return Err("instruction".into()),
         }
+        Ok(())
+    }
+    /// `for (init; test; suite)`, sa portée déjà ouverte.
+    fn boucle_for(&mut self, f: &'a ForStatement<'a>, o: bool, etiq: Option<String>) -> E {
+        match &f.init {
+            Some(ForStatementInit::VariableDeclaration(v)) => self.variables(v)?,
+            Some(e) => {
+                self.effet(e.to_expression())?;
+            }
+            None => {}
+        }
+        let sauve = self.h().libre;
+        let mut fin = match &f.test {
+            Some(t) => self.condition(t, false)?,
+            None => vec![],
+        };
+        self.entrer(etiq, true);
+        let debut = self.ici();
+        self.instr(&f.body)?;
+        let b = self.h().boucles.pop().unwrap();
+        self.poser(b.reprises)?;
+        if o {
+            self.emet(Op::CopierCtx, 0, 0, 0);
+        }
+        if let Some(u) = &f.update {
+            self.effet(u)?;
+        }
+        self.h().libre = sauve;
+        // Test répété en bas : un seul saut par tour.
+        match &f.test {
+            Some(t) => {
+                let l = self.condition(t, true)?;
+                l.into_iter().try_for_each(|i| self.viser(i, debut))?;
+            }
+            None => {
+                let j = self.emet(Op::Saut, 0, 0, 0);
+                self.viser(j, debut)?;
+            }
+        }
+        fin.extend(b.sorties);
+        self.poser(fin)?;
         Ok(())
     }
     fn essai(&mut self, t: &'a TryStatement<'a>) -> E {
@@ -1853,6 +1900,7 @@ impl<'a> Comp<'a, '_> {
             c.essais = f.essais;
             c.finals.truncate(i);
             match f.bloc {
+                None if f.jetable.is_some() => self.liberer(f.iter, f.jetable == Some(true))?,
                 Some(b) => self.bloc_final(b)?,
                 None => {
                     self.emet(Op::IterFermer, f.iter, 0, 0);
@@ -1929,7 +1977,7 @@ impl<'a> Comp<'a, '_> {
             let c = self.h();
             let (ctx, essais) = (c.ctx, c.essais);
             c.essais += 1;
-            c.finals.push(Final { bloc: None, iter: it, ctx, essais });
+            c.finals.push(Final { bloc: None, iter: it, ctx, essais, jetable: None });
         }
         self.entrer(etiq, true);
         let la = self.ici();
@@ -1951,10 +1999,24 @@ impl<'a> Comp<'a, '_> {
         };
         let ouvert = self.declarer(sc, &[]);
         match g {
-            ForStatementLeft::VariableDeclaration(x) => self.motif(&x.declarations[0].id, v)?,
-            g => self.affecter_cible(g.to_assignment_target(), v)?,
+            ForStatementLeft::VariableDeclaration(x) => match sorte(x) {
+                None => {
+                    self.motif(&x.declarations[0].id, v)?;
+                    self.instr(corps)?;
+                }
+                Some(attend) => self.proteger(attend, |c| {
+                    let etat = c.h().ressource;
+                    let a = c.imm(None, if attend { VRAI } else { FAUX });
+                    c.noter_ressource(etat, v, a)?;
+                    c.motif(&x.declarations[0].id, v)?;
+                    c.instr(corps)
+                })?,
+            },
+            g => {
+                self.affecter_cible(g.to_assignment_target(), v)?;
+                self.instr(corps)?;
+            }
         }
-        self.instr(corps)?;
         let b = self.h().boucles.pop().unwrap();
         // `continue` a déjà refermé les contextes ouverts depuis l'entrée.
         self.fermer(ouvert);
@@ -1980,11 +2042,14 @@ impl<'a> Comp<'a, '_> {
         self.poser(vec![e])?;
         let r = self.reg();
         self.emet(Op::Attrape, r, 0, 0);
-        self.emet(Op::IterFermer, it, 0, 1);
+        self.emet(Op::IterFermer, it, r, 1);
         self.emet(Op::Lever, r, 0, 0);
         self.poser(fin)
     }
     fn variables(&mut self, v: &'a VariableDeclaration<'a>) -> E {
+        if let Some(attend) = sorte(v) {
+            return self.ressources(v, attend);
+        }
         for d in &v.declarations {
             let sauve = self.h().libre;
             match (&d.id, &d.init) {
@@ -2059,22 +2124,24 @@ impl<'a> Comp<'a, '_> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                let it = self.iterer(r);
-                for q in a.elements.iter() {
-                    let sauve = self.h().libre;
-                    let v = self.suivant(it)?;
-                    if let Some(q) = q.as_binding_pattern() {
-                        self.motif(q, v)?;
+                // Des noms seuls ne peuvent rien lever en cours de route : pas besoin de `try`.
+                let simple = a.elements.iter().all(|q| q.as_binding_pattern().is_none_or(|q| matches!(q, BindingPattern::BindingIdentifier(_)))) && a.rest.as_ref().is_none_or(|x| matches!(x.argument, BindingPattern::BindingIdentifier(_)));
+                self.liste(r, !simple, a.rest.is_some(), |s, it| {
+                    for q in a.elements.iter() {
+                        let sauve = s.h().libre;
+                        let v = s.suivant(it)?;
+                        if let Some(q) = q.as_binding_pattern() {
+                            s.motif(q, v)?;
+                        }
+                        s.h().libre = sauve;
                     }
-                    self.h().libre = sauve;
-                }
-                if let Some(x) = &a.rest {
-                    let v = self.reg();
-                    self.emet(Op::IterReste, v, it, 0);
-                    self.motif(&x.argument, v)?;
-                } else {
-                    self.emet(Op::IterFermer, it, 0, 0);
-                }
+                    if let Some(x) = &a.rest {
+                        let v = s.reg();
+                        s.emet(Op::IterReste, v, it, 0);
+                        s.motif(&x.argument, v)?;
+                    }
+                    Ok(())
+                })?;
             }
             BindingPattern::AssignmentPattern(a) => {
                 let t = self.reg();
@@ -2143,22 +2210,34 @@ impl<'a> Comp<'a, '_> {
     fn affecter_motif(&mut self, c: &'a AssignmentTarget<'a>, r: Rg) -> E {
         match c {
             AssignmentTarget::ArrayAssignmentTarget(a) => {
-                let it = self.iterer(r);
-                for q in a.elements.iter() {
-                    let sauve = self.h().libre;
-                    let v = self.suivant(it)?;
-                    if let Some(q) = q.as_assignment_target_maybe_default() {
-                        self.affecter_defaut(q, v)?;
+                let nom = |q: &AssignmentTargetMaybeDefault| matches!(q, AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(_));
+                let simple = a.elements.iter().all(|q| q.as_assignment_target_maybe_default().is_none_or(nom)) && a.rest.as_ref().is_none_or(|x| matches!(x.target, AssignmentTarget::AssignmentTargetIdentifier(_)));
+                self.liste(r, !simple, a.rest.is_some(), |s, it| {
+                    for q in a.elements.iter() {
+                        let sauve = s.h().libre;
+                        match q.as_assignment_target_maybe_default() {
+                            None => {
+                                s.suivant(it)?;
+                            }
+                            Some(q) => s.affecter_apres(q, |s| s.suivant(it))?,
+                        }
+                        s.h().libre = sauve;
                     }
-                    self.h().libre = sauve;
-                }
-                if let Some(x) = &a.rest {
-                    let v = self.reg();
-                    self.emet(Op::IterReste, v, it, 0);
-                    self.affecter_cible(&x.target, v)?;
-                } else {
-                    self.emet(Op::IterFermer, it, 0, 0);
-                }
+                    if let Some(x) = &a.rest {
+                        // La cible s'évalue avant de vider l'itérateur.
+                        let cible = match x.target.as_member_expression() {
+                            Some(m) => Some(s.membre(m)?),
+                            None => None,
+                        };
+                        let v = s.reg();
+                        s.emet(Op::IterReste, v, it, 0);
+                        match cible {
+                            Some((o, k)) => s.ecrire_membre(o, &k, v)?,
+                            None => s.affecter_cible(&x.target, v)?,
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             AssignmentTarget::ObjectAssignmentTarget(o) => {
                 // `{}` face à `null` ou `undefined` lève aussi.
@@ -2188,8 +2267,15 @@ impl<'a> Comp<'a, '_> {
                             self.affecter_nom(&p.binding, l, v);
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                            self.lire_cle(&p.name, r, v, note)?;
-                            self.affecter_defaut(&p.binding, v)?;
+                            if nom_cle(&p.name).is_some() {
+                                self.affecter_apres(&p.binding, |s| {
+                                    s.lire_cle(&p.name, r, v, note)?;
+                                    Ok(v)
+                                })?;
+                            } else {
+                                self.lire_cle(&p.name, r, v, note)?;
+                                self.affecter_defaut(&p.binding, v)?;
+                            }
                         }
                     }
                     self.h().libre = sauve;
@@ -2203,6 +2289,56 @@ impl<'a> Comp<'a, '_> {
             _ => return Err("cible d'affectation".into()),
         }
         Ok(())
+    }
+    /// Une cible qui est une propriété s'évalue avant la lecture de la valeur qu'elle recevra.
+    fn affecter_apres(&mut self, c: &'a AssignmentTargetMaybeDefault<'a>, lire: impl FnOnce(&mut Self) -> E<Rg>) -> E {
+        let (cible, defaut) = match c {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (d.binding.as_member_expression(), Some(&d.init)),
+            c => (c.to_assignment_target().as_member_expression(), None),
+        };
+        let Some(m) = cible else {
+            let v = lire(self)?;
+            return self.affecter_defaut(c, v);
+        };
+        let (o, k) = self.membre(m)?;
+        let v = lire(self)?;
+        if let Some(e) = defaut {
+            let j = self.emet(Op::SautPasIndef, v, 0, 0);
+            self.vers(e, v)?;
+            self.poser(vec![j])?;
+        }
+        self.ecrire_membre(o, &k, v)
+    }
+    /// Parcourt `r` pour un motif de liste, puis ferme l'itérateur, sauf s'il a été vidé par `...`.
+    /// `garde` : le ferme aussi quand le motif est interrompu (exception, `return` d'un générateur).
+    fn liste(&mut self, r: Rg, garde: bool, vide: bool, f: impl FnOnce(&mut Self, Rg) -> E) -> E {
+        let it = self.iterer(r);
+        if !garde {
+            f(self, it)?;
+            if !vide {
+                self.emet(Op::IterFermer, it, 0, 0);
+            }
+            return Ok(());
+        }
+        let e = self.emet(Op::Essayer, 0, 0, 0);
+        let c = self.h();
+        let (ctx, essais) = (c.ctx, c.essais);
+        c.essais += 1;
+        c.finals.push(Final { bloc: None, iter: it, ctx, essais, jetable: None });
+        f(self, it)?;
+        self.h().finals.pop();
+        self.h().essais -= 1;
+        self.emet(Op::FinEssai, 1, 0, 0);
+        if !vide {
+            self.emet(Op::IterFermer, it, 0, 0);
+        }
+        let fin = self.emet(Op::Saut, 0, 0, 0);
+        self.poser(vec![e])?;
+        let x = self.reg();
+        self.emet(Op::Attrape, x, 0, 0);
+        self.emet(Op::IterFermer, it, x, 1);
+        self.emet(Op::Lever, x, 0, 0);
+        self.poser(vec![fin])
     }
     fn affecter_defaut(&mut self, c: &'a AssignmentTargetMaybeDefault<'a>, v: Rg) -> E {
         if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) = c {
@@ -2234,8 +2370,10 @@ impl<'a> Comp<'a, '_> {
                 self.emet(Op::ConstErreur, 0, 0, 0);
             }
         } else {
-            if let (None, Lieu::Global(n)) = (s, l) {
-                if self.c.last().is_some_and(|c| c.f.drapeaux & F_LAXE == 0) {
+            if let Lieu::Global(n) = l {
+                // Un nom que rien ne déclare, en mode strict ; un `let` peut-être encore en zone morte.
+                let zone_morte = s.is_some() && self.surveillee(i);
+                if zone_morte || s.is_none() && self.c.last().is_some_and(|c| c.f.drapeaux & F_LAXE == 0) {
                     self.emet32(Op::VerifGlobal, 0, n);
                 }
             }
@@ -2252,6 +2390,15 @@ impl<'a> Comp<'a, '_> {
             Prive::Litteral(k) => Cle::Nom(k),
             Prive::Ctx(niveau, rang) => Cle::Reg(self.lire(Lieu::Ctx(niveau, rang), None)),
         })
+    }
+    /// Ce qu'il faut porter en propre pour atteindre `#n` : la marque de sa classe pour une méthode, le
+    /// nom lui-même pour un membre statique. Rien pour un champ d'instance, ni depuis un `eval`.
+    fn garde(&mut self, n: &str, o: Rg) -> E {
+        let Some(g) = self.classes.iter().rev().flatten().find(|x| x.0 == n).and_then(|x| x.2) else { return Ok(()) };
+        let k = self.prive(if g.is_empty() { n } else { g })?;
+        let k = self.registre_cle(k);
+        self.emet(Op::Marque, o, k, 0);
+        Ok(())
     }
     /// La fonction qui donne leur sens à `super`, `new.target` et `arguments` : la plus proche non fléchée.
     fn contexte(&self) -> Contexte {
@@ -2308,6 +2455,28 @@ impl<'a> Comp<'a, '_> {
                 }
             }
         }
+        // Les méthodes d'instance partagent une marque de classe, posée sur chaque objet construit ; un
+        // membre statique se vérifie par son nom même.
+        let membre = |n: &str| {
+            let mut methode = false;
+            for m in &c.body.body {
+                if let Some(PropertyKey::PrivateIdentifier(p)) = m.property_key() {
+                    if p.name.as_str() == n {
+                        if m.r#static() {
+                            return Some("");
+                        }
+                        methode |= matches!(m, ClassElement::MethodDefinition(_));
+                    }
+                }
+            }
+            methode.then_some("@i")
+        };
+        let mut gardes: Vec<Option<&'static str>> = prives.iter().map(|n| membre(n)).collect();
+        let marque = gardes.contains(&Some("@i"));
+        if marque {
+            prives.push("@i".into());
+            gardes.push(None);
+        }
         // Le résultat reste après la fermeture du contexte de la classe.
         let res = self.reg();
         let parent = self.reg();
@@ -2328,11 +2497,11 @@ impl<'a> Comp<'a, '_> {
                 self.emet32(Op::NouveauPrive, r, k);
                 self.ecrire(Lieu::Ctx(niveau, i as u16), r);
             }
-            self.classes.push(prives.into_iter().enumerate().map(|(i, n)| (n, Prive::Ctx(niveau, i as u16))).collect());
+            self.classes.push(prives.into_iter().zip(gardes).enumerate().map(|(i, (n, g))| (n, Prive::Ctx(niveau, i as u16), g)).collect());
         } else {
-            self.classes.push(prives.into_iter().map(|n| {
+            self.classes.push(prives.into_iter().zip(gardes).map(|(n, g)| {
                 let k = format!("\0#{n}@{id}");
-                (n, Prive::Litteral(k))
+                (n, Prive::Litteral(k), g)
             }).collect());
         }
         let f = self.reg();
@@ -2343,7 +2512,7 @@ impl<'a> Comp<'a, '_> {
             ClassElement::StaticBlock(_) => st,
             _ => false,
         };
-        let champs = c.body.body.iter().any(|m| est_champ(&m, false));
+        let champs = marque || c.body.body.iter().any(|m| est_champ(&m, false));
         let dr = F_CLASSE | if derive { F_DERIVE } else { 0 };
         let ctor = c.body.body.iter().find_map(|m| match m {
             ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() => Some(m),
@@ -2431,11 +2600,16 @@ impl<'a> Comp<'a, '_> {
             self.h().libre = sauve;
         }
         for st in [false, true] {
-            if !c.body.body.iter().any(|m| est_champ(&m, st)) {
+            if !(c.body.body.iter().any(|m| est_champ(&m, st)) || marque && !st) {
                 continue;
             }
             let x = self.interne("", c.span, F_METHODE, |s| {
                 s.h().champ = true;
+                if marque && !st {
+                    let k = s.prive("@i")?;
+                    let k = s.registre_cle(k);
+                    s.emet(Op::Marquer, 0, k, 0);
+                }
                 for m in c.body.body.iter().filter(|m| est_champ(m, st)) {
                     let sauve = s.h().libre;
                     match m {
@@ -2457,9 +2631,14 @@ impl<'a> Comp<'a, '_> {
                             };
                             match (nom.filter(|_| cle.is_none()), rang(p)) {
                                 _ if cle.is_some() => {
+                                    s.emet(Op::Marquer, 0, cle.unwrap(), 1);
                                     s.emet(Op::DefinirEl, 0, cle.unwrap(), v);
                                 }
                                 (Some(n), _) => {
+                                    if n.starts_with('\0') && !st {
+                                        let k = s.texte(None, &n);
+                                        s.emet(Op::Marquer, 0, k, 1);
+                                    }
                                     let c = s.cache(&n, Usage::Definir)?;
                                     s.emet(Op::Definir, 0, v, c);
                                 }
@@ -2755,6 +2934,7 @@ impl<'a> Comp<'a, '_> {
             MemberExpression::PrivateFieldExpression(p) => {
                 let o = self.expr(&p.object)?;
                 self.facultatif(p.optional, o)?;
+                self.garde(&p.field.name, o)?;
                 let k = self.prive(&p.field.name)?;
                 Ok((o, k))
             }
@@ -2823,11 +3003,17 @@ impl<'a> Comp<'a, '_> {
         }
     }
     fn fleche(&mut self, f: &'a ArrowFunctionExpression<'a>, nom: &str, d: Option<Rg>) -> E<Rg> {
+        let avant = self.terminaux;
         let (l, e) = match &f.body {
-            ArrowFunctionBody::FunctionBody(b) => (&b.statements[..], None),
+            ArrowFunctionBody::FunctionBody(b) => {
+                self.terminaux |= terminaux::demandes(&b.directives);
+                (&b.statements[..], None)
+            }
             b => (&[][..], b.as_expression()),
         };
-        self.fonction(nom, f.scope_id.get().unwrap(), &f.params, l, e, true, None, f.span, (false, f.r#async), d)
+        let r = self.fonction(nom, f.scope_id.get().unwrap(), &f.params, l, e, true, None, f.span, (false, f.r#async), d);
+        self.terminaux = avant;
+        r
     }
     fn binaire(op: BinaryOperator) -> Option<Op> {
         use BinaryOperator::*;
@@ -3054,7 +3240,7 @@ impl<'a> Comp<'a, '_> {
                 }
             }
         }
-        for (nom, p) in self.classes.iter().rev().flatten() {
+        for (nom, p, _) in self.classes.iter().rev().flatten() {
             if let Prive::Ctx(n, i) = p {
                 if vus.insert(format!("#{nom}")) {
                     l.push(format!("{}\u{1}{i}\u{1}#{nom}", ctx - n));
@@ -3678,7 +3864,8 @@ impl<'a> Comp<'a, '_> {
                 let r = dest!();
                 let sauve = self.h().libre;
                 let o = self.expr(&p.right)?;
-                let k = self.prive(&p.left.name)?;
+                let g = self.classes.iter().rev().flatten().find(|x| x.0 == p.left.name.as_str()).and_then(|x| x.2);
+                let k = self.prive(g.filter(|g| !g.is_empty()).unwrap_or(&p.left.name))?;
                 let k = self.registre_cle(k);
                 self.emet(Op::Dans, r, k, o);
                 self.h().libre = sauve;
@@ -3918,6 +4105,7 @@ fn nom_cle(k: &PropertyKey) -> Option<String> {
         PropertyKey::StaticStringLiteral(s) => s.value.as_str().map(|s| vrai(s).into_owned()),
         PropertyKey::StringLiteral(s) => s.value.as_str().map(|s| vrai(s).into_owned()),
         PropertyKey::StaticNumericLiteral(n) => Some(crate::vm::ecrire_nombre(n.value)),
+        PropertyKey::StaticBigIntLiteral(n) => Some(n.value.to_string()),
         _ => None,
     }
 }

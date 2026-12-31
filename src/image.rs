@@ -36,6 +36,10 @@ fn entete(m: &mut Vm) -> Vec<u8> {
     o
 }
 pub fn sauver(m: &mut Vm, f: &Path) -> std::io::Result<usize> {
+    // Des tampons partagés vivent hors du tas : l'image ne les contiendrait pas.
+    if m.fils.as_ref().is_some_and(|f| !f.blocs.is_empty()) {
+        return Err(std::io::Error::other("mémoire partagée entre fils"));
+    }
     let o = entete(m);
     let tmp = f.with_extension(format!("{}.tmp", std::process::id()));
     let mut s = std::fs::File::create(&tmp)?;

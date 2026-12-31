@@ -2,6 +2,7 @@
 // Rien n'est exclu : language, built-ins, annexB, intl402 et staging, scripts et modules. Chaque test est
 // lancé dans tous les modes qu'il demande (strict et non strict) et ne compte que s'ils réussissent tous.
 // RATES=<fichier> : liste des échecs ; DETAIL=1 : score par dossier.
+// TERMINAUX=1 : avec l'option des appels terminaux (éteinte par défaut).
 const fs = require('fs'), path = require('path'), { execFile } = require('child_process'), os = require('os');
 const [moteur, D, pas = '1', filtre = ''] = process.argv.slice(2);
 const DOSSIERS = ['language', 'built-ins', 'annexB', 'intl402', 'staging'];
@@ -40,6 +41,7 @@ async function un(k) {
     let faute = null;
     for (const mode of modes) {
       const args = ['--test262'];
+      if (process.env.TERMINAUX) args.push('--appels-terminaux');
       if (drapeaux.includes('CanBlockIsFalse')) args.push('--sans-attente');
       if (!raw) args.push(banc(['assert.js', 'sta.js', ...(asy ? ['doneprintHandle.js'] : []), ...liste('includes')]));
       if (mode === 'strict') args.push('--strict');

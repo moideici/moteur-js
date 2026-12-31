@@ -15,5 +15,7 @@ pub mod promesse;
 pub mod texte;
 pub mod image;
 pub mod depot;
+pub mod partage;
+mod agents;
 pub mod grand;
 pub mod modules;

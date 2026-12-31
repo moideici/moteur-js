@@ -471,7 +471,7 @@ ops! {$ m pc r b e i a bb c;
         let o = g!(bb);
         if !est_ref(o) { lent!() }
         let n = match sorte(b, o) {
-            k::TAB if l(b, o, 5) & LONGUEUR_PROPRE == 0 => 4,
+            k::TAB if l(b, o, 0) & PERCE == 0 || l(b, o, 5) & LONGUEUR_PROPRE == 0 => 4,
             k::T8 | k::T16 | k::CORDE => 1,
             _ => lent!(),
         };

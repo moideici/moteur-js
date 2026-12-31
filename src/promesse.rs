@@ -117,7 +117,22 @@ pub fn then(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     if cellule(m, p).is_none() {
         return Err(m.erreur("TypeError: Method Promise.prototype.then called on incompatible receiver"));
     }
-    let [f, g] = [0, 1].map(|i| Some(a(m, b, n, i)).filter(|&f| m.appelable(f)).unwrap_or(INDEF));
+    // Une autre classe (`constructor`, `Symbol.species`) fabrique la promesse rendue : voir `base.js`.
+    let c = m.lire(p, m.rac[rac::A_CONSTRUCTOR])?;
+    if c != m.rac[rac::F_PROMESSE] {
+        let (x, y) = (a(m, b, n, 0), a(m, b, n, 1));
+        let aide = m.rac[rac::PUIS_ESPECE];
+        return m.appeler(aide, INDEF, &[p, x, y, c]);
+    }
+    enchainer(m, p, b, n, 0)
+}
+/// `N.puisNu(promesse, oui, non)` : `then` sans consulter la classe.
+pub fn then_nu(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
+    let p = a(m, b, n, 0);
+    enchainer(m, p, b, n, 1)
+}
+fn enchainer(m: &mut Vm, p: V, b: u32, n: u32, de: u32) -> Res {
+    let [f, g] = [de, de + 1].map(|i| Some(a(m, b, n, i)).filter(|&f| m.appelable(f)).unwrap_or(INDEF));
     let d = neuve(m);
     let q = m.proto_de(p);
     if q != m.rac[rac::P_PROMESSE] {
@@ -188,6 +203,10 @@ impl Vm {
     pub fn vider_taches(&mut self) -> Vec<String> {
         let mut erreurs = vec![];
         loop {
+            // Une chaîne sans fin de micro-tâches ne doit pas retenir un `waitAsync` échu.
+            if self.fils.is_some() && self.tete_taches % 64 == 0 {
+                self.recolter_attentes();
+            }
             let f = self.rac[rac::TACHES];
             let n = self.t.l(f, 4);
             if self.tete_taches >= n {

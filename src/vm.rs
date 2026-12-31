@@ -10,6 +10,7 @@ use crate::tas::*;
 use rustc_hash::FxHashMap;
 
 mod rapide;
+mod terminaux;
 
 pub type Res = Result<V, ()>;
 
@@ -116,7 +117,20 @@ pub mod rac {
     pub const A_ARGUMENTS: usize = 148;
     /// Clé cachée de la pile d'appels d'une erreur.
     pub const S_PILE: usize = 149;
-    pub const N: usize = 150;
+    /// Aides de `using` (voir `base.js`).
+    pub const RESSOURCES: usize = 150;
+    /// Fonction qui résout un `waitAsync` sur un bloc partagé.
+    pub const ATTENTES: usize = 151;
+    /// `Function.prototype[Symbol.hasInstance]` : `instanceof` le reconnaît sans l'appeler.
+    pub const INSTANCE_ORDINAIRE: usize = 152;
+    /// `%AsyncGeneratorPrototype%`
+    pub const P_AGEN: usize = 153;
+    /// `JSON.parse` avec fonction de révision.
+    pub const REVIVRE: usize = 154;
+    /// `%Promise%`, et `then` pour les promesses d'une autre classe.
+    pub const F_PROMESSE: usize = 155;
+    pub const PUIS_ESPECE: usize = 156;
+    pub const N: usize = 157;
 }
 
 #[derive(Clone, Copy)]
@@ -236,6 +250,10 @@ pub struct Vm {
     pub horloge: bool,
     /// Faux pour un fil qui ne doit pas s'endormir (`Atomics.wait` du fil d'une page).
     pub peut_attendre: bool,
+    /// Option : appels terminaux pour tout le code strict compilé ensuite.
+    pub terminaux: bool,
+    /// Tampons partagés avec d'autres fils et attentes en cours (rien tant que rien n'est partagé).
+    pub fils: Option<Box<crate::partage::Fils>>,
     /// Le lanceur sert les modules depuis le disque, à partir de ce fichier.
     pub disque: Option<String>,
     /// Un prototype porte un indice : les trous d'un tableau ne sont plus forcément vides, et les
@@ -276,6 +294,9 @@ pub const FIXE: u32 = 1 << 27;
 pub const SPECIALE: u32 = 1 << 15;
 
 impl Globales for Vm {
+    fn appels_terminaux(&self) -> bool {
+        self.terminaux
+    }
     fn index(&mut self, nom: &str) -> u32 {
         if let Some(&i) = self.index.get(nom) {
             return i;
@@ -302,7 +323,7 @@ impl Vm {
     pub fn nue() -> Vm {
         // SAFETY : pages à zéro ; un mot nul est une référence nulle, ignorée du ramasse-miettes.
         let pile = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(PILE + 65536).unwrap()) } as *mut u32;
-        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), globales_fixes: Default::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
+        Vm { t: Tas::new(), pile, cadres: vec![], essais: vec![], rac: vec![0; rac::N], noms: vec![], index: FxHashMap::default(), globales_fixes: Default::default(), mega: vec![(0, 0, 0); 1024], commun: vec![[0; 5]; COMMUN], fixes: [(0, 0, 0); 16], epoque_proto: 1, sources: 0, garder_textes: false, textes: vec![], non_geres: vec![], debut: std::time::Instant::now(), sans_gc: 0, bas_libre: 0, acces: (0, 0, [0; 4], 0), racines: FxHashMap::default(), regex: FxHashMap::default(), regexes: vec![], prises: vec![], refus: false, eval_direct: false, cible_eval: INDEF, alea: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1), large: (0, 0, Default::default()), jeton: std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0x3fff_ffff, hote: None, carburant: 1 << 20, echeance: None, tete_taches: 0, horloge: false, peut_attendre: true, terminaux: false, fils: None, disque: None, indices_herites: false, depot: None, sortie: (std::ptr::null(), 0), fond: 0, etat: (std::ptr::null(), std::ptr::null_mut(), 0), #[cfg(feature = "compter")] ops: vec![0; 256], #[cfg(feature = "compter")] paires: vec![0; 65536], #[cfg(feature = "compter")] op_avant: 0, #[cfg(feature = "compter")] temps: FxHashMap::default(), #[cfg(feature = "compter")] chrono: (0, String::new(), 0, 0), arret: None }
     }
     #[cfg(feature = "compter")]
     pub fn chrono(&mut self) {
@@ -352,7 +373,14 @@ impl Vm {
         let f = m.forme_racine(NUL, 8);
         m.rac[rac::P_OBJ] = m.objet_de(f);
         let po = m.rac[rac::P_OBJ];
-        for p in [rac::P_FON, rac::P_TAB, rac::P_MAP, rac::P_TXT, rac::P_NUM, rac::P_ERR, rac::P_SYM, rac::P_BOOL, rac::P_SET, rac::P_DATE, rac::P_REGEX, rac::P_PROMESSE, rac::P_GEN, rac::P_BIG] {
+        // `Function.prototype` est lui-même une fonction, qui ne fait rien.
+        let f = m.forme_racine(po, 0);
+        let v = m.t.neuf(k::FON, 8);
+        for (i, x) in [f, 0, ent(natif::numero("\0vide") as i32), 0, INDEF, 0, 0].into_iter().enumerate() {
+            m.t.e(v, 1 + i, x);
+        }
+        m.rac[rac::P_FON] = v;
+        for p in [rac::P_TAB, rac::P_MAP, rac::P_TXT, rac::P_NUM, rac::P_ERR, rac::P_SYM, rac::P_BOOL, rac::P_SET, rac::P_DATE, rac::P_REGEX, rac::P_PROMESSE, rac::P_GEN, rac::P_BIG] {
             let f = m.forme_racine(po, 8);
             m.rac[p] = m.objet_de(f);
         }
@@ -390,6 +418,25 @@ impl Vm {
     /// Objet `$262`, que la suite de conformité attend de son hôte.
     pub fn global_test262(&mut self) {
         let _ = self.executer("var $262 = { global: globalThis, gc() {}, evalScript: (0, eval), agent: {} };");
+        // Les agents : `receiveBroadcast` reçoit un tampon vide, que le natif branche sur le bloc diffusé.
+        let noms = ["agentDemarrer", "agentDiffuser", "agentRecevoir", "agentRapporter", "agentRapport", "agentDormir", "agentMaintenant"];
+        let l = self.tableau(noms.len() as u32);
+        for x in noms {
+            let f = self.fonction_native(natif::numero(x));
+            self.pousser(l, f);
+        }
+        let installer = "(function (N) { const [start, broadcast, recevoir, report, getReport, sleep, monotonicNow] = N; const Tampon = SharedArrayBuffer;
+            Object.assign($262.agent, { start, broadcast, report, getReport, sleep, monotonicNow, leaving() {},
+              receiveBroadcast(f) { const sab = new Tampon(0); if (recevoir(sab)) f(sab); } });
+              class AbstractModuleSource { constructor() { throw new TypeError('AbstractModuleSource cannot be constructed'); } }
+              Object.defineProperty(AbstractModuleSource.prototype, Symbol.toStringTag, { configurable: true,
+                get: Object.getOwnPropertyDescriptor({ get [Symbol.toStringTag]() { return undefined; } }, Symbol.toStringTag).get });
+              $262.AbstractModuleSource = AbstractModuleSource; })";
+        if self.executer("var $agents;").is_ok() {
+            self.global("$agents", l);
+            let _ = self.executer(&format!("{installer}($agents); delete globalThis.$agents;"));
+            self.global("$agents", TROU);
+        }
         let f = self.fonction_native(natif::numero("tamponDetacher"));
         let o = self.lire_global("$262");
         let n = self.nom("detachArrayBuffer");
@@ -739,6 +786,7 @@ impl Vm {
         self.sur_objet(o, cle, v, dr)
     }
     /// Propriété écrite dans la forme de l'objet, `globalThis` compris.
+    #[inline(always)]
     fn sur_objet(&mut self, o: R, cle: R, v: V, dr: u32) {
         let f = self.t.l(o, 1);
         let l = self.lignes(f);
@@ -1342,6 +1390,9 @@ impl Vm {
                 Trouve::Valeur(v) => return Ok(v),
                 Trouve::Absent if self.manquer(cle) => return Err(self.prive_absent()),
                 Trouve::Absent => return Ok(INDEF),
+                Trouve::Lecteur(INDEF) if self.manquer(cle) => {
+                    return Err(self.erreur("TypeError: Private accessor was defined without a getter"));
+                }
                 Trouve::Lecteur(INDEF) => return Ok(INDEF),
                 Trouve::Lecteur(f) => {
                     self.acces = (f, o, [0; 4], 0);
@@ -1500,7 +1551,11 @@ impl Vm {
                         return None;
                     }
                     if est_ent(c) {
-                        return (cle == self.rac[rac::A_LENGTH]).then_some(ent(1));
+                        // Les fonctions `resolve` et `reject` d'une promesse ont un nom vide.
+                        if cle == self.rac[rac::A_NAME] {
+                            return natif::NATIFS.get(val_ent(c) as usize).filter(|n| matches!(n.nom, "resoudre" | "rejeter")).map(|_| self.rac[rac::T_VIDE]);
+                        }
+                        return Some(ent(1));
                     }
                     return Some(if cle == self.rac[rac::A_NAME] { self.t.l(c, 6) } else { ent(val_ent(self.t.l(c, 4)) >> 24) });
                 }
@@ -1553,8 +1608,9 @@ impl Vm {
         if p != 0 {
             return p;
         }
-        if val_ent(self.t.l(self.t.l(f, 3), 5)) as u32 & F_GEN != 0 {
-            let fo = self.forme_racine(self.rac[rac::P_GEN], 2);
+        let dr = val_ent(self.t.l(self.t.l(f, 3), 5)) as u32;
+        if dr & F_GEN != 0 {
+            let fo = self.forme_racine(self.rac[if dr & F_ASYNC != 0 { rac::P_AGEN } else { rac::P_GEN }], 2);
             let p = self.objet_de(fo);
             self.t.ev(f, 6, p);
             return p;
@@ -1624,6 +1680,8 @@ impl Vm {
                     }
                 }
             }
+            // Les caractères d'un texte emballé ne s'écrivent pas.
+            k::OBJ if h & EMBALLE != 0 && self.caractere_emballe(o, cle).is_some() => return Err(self.lecture_seule(cle)),
             k::VUE if self.t.l(o, 6) != vues::DATAVIEW => {
                 if let Some(x) = vues::numerique(self, cle) {
                     if recu == o {
@@ -2542,6 +2600,10 @@ impl Vm {
         if self.t.l(c, 0) & (FIGE | INEXT) != 0 && matches!(nom, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill") {
             return false;
         }
+        // `length` non modifiable : l'écrire doit lever.
+        if self.t.l(c, 5) & LONGUEUR_FIXE != 0 && matches!(nom, "push" | "pop" | "shift" | "unshift" | "splice") {
+            return false;
+        }
         if !matches!(nom, "concat" | "filter" | "map" | "slice" | "splice") {
             return true;
         }
@@ -2823,6 +2885,11 @@ impl Vm {
                     if c.nt != 0 {
                         let o = unsafe { *r };
                         if !self.t.est_objet(v) {
+                            if v != INDEF && val_ent(self.t.l(c.code, 5)) as u32 & F_DERIVE != 0 {
+                                self.erreur("TypeError: Derived constructors may only return object or undefined");
+                                while self.essais.last().is_some_and(|e| e.cadre as usize > self.cadres.len()) { self.essais.pop(); }
+                                leve!();
+                            }
                             if o == TROU {
                                 self.erreur("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
                                 while self.essais.last().is_some_and(|e| e.cadre as usize > self.cadres.len()) { self.essais.pop(); }
@@ -3193,7 +3260,7 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (o, x) = (g!(bb), g!(c));
                     let x = ou!(self.cle(x));
-                    if self.simple(o) && self.indice(x).is_some() {
+                    if self.simple(o) && self.t.l(o, 0) & (FIGE | INEXT) == 0 && self.indice(x).is_some() {
                         let i = self.indice(x).unwrap();
                         if self.el(o, i) != TROU {
                             self.t.e(self.t.l(o, 3), 2 + i as usize, TROU);
@@ -3235,6 +3302,27 @@ impl Vm {
                     let d = self.t.l(cs, 2 + (i >> 32) as usize);
                     s!(a, objets::symbole(self, d, true));
                 }
+                Op::Marque => {
+                    decoder!(a, bb, c);
+                    let (o, k) = (g!(a), g!(bb));
+                    if !self.t.est_objet(o) || self.t.est(o, k::PROXY) || self.propre(o, k).is_none() {
+                        self.prive_absent();
+                        leve!();
+                    }
+                }
+                Op::Marquer => {
+                    decoder!(a, bb, c);
+                    let (o, k) = (g!(a), g!(bb));
+                    if self.t.est_objet(o) && !self.t.est(o, k::PROXY) {
+                        if self.propre(o, k).is_some() {
+                            self.erreur("TypeError: Cannot initialize private members twice on the same object");
+                            leve!();
+                        }
+                        if c == 0 {
+                            self.definir(o, k, INDEF, CACHEE | LECTURE);
+                        }
+                    }
+                }
                 Op::DansAvec => {
                     decoder!(a, bb, c);
                     let (x, o) = (g!(bb), g!(c));
@@ -3264,6 +3352,35 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (o, f) = (g!(bb), g!(c));
                     s!(a, bool_v(ou!(objets::instance_de(self, o, f))));
+                }
+                Op::AppelTerminal => {
+                    decoder!(a, bb, c);
+                    let argc = (c & 0x3fff) as u32;
+                    if c & 0x8000 != 0 {
+                        s!(bb + 1, INDEF);
+                    }
+                    let mut eval = false;
+                    if c & 0x4000 != 0 {
+                        eval = self.est_eval(g!(bb));
+                        self.eval_direct = eval;
+                        let ceci = if eval { g!(0) } else { INDEF };
+                        s!(bb + 1, ceci);
+                    }
+                    ranger!();
+                    if self.t.haut > self.t.limite {
+                        self.ramasser(false);
+                    }
+                    let ici = self.cadres.last().unwrap().base + bb as u32;
+                    let repris = if eval { None } else { self.reprendre_cadre(ici, argc) };
+                    let (bas, dst) = repris.unwrap_or((ici, a as u16));
+                    match self.entrer(bas, argc, dst, 0) {
+                        Ok(None) => charger!(),
+                        Ok(Some(v)) => {
+                            charger!();
+                            s!(a, v);
+                        }
+                        Err(()) => leve!(),
+                    }
                 }
                 op @ (Op::Appel | Op::AppelNu | Op::Construire | Op::EvalDirect) => {
                     decoder!(a, bb, c);
@@ -3737,6 +3854,8 @@ impl Vm {
                     decoder!(a, bb, c);
                     let l = self.tableau(0);
                     let (o, mut n) = (g!(bb), g!(bb + 1));
+                    // Vidé, ou en panne : plus rien à refermer ensuite.
+                    s!(bb + 1, FAUX);
                     if n != FAUX {
                         while let Ok(v) = ou!(objets::iter_suivant(self, o, &mut n)) {
                             self.pousser(l, v);
@@ -3746,7 +3865,9 @@ impl Vm {
                 }
                 Op::IterFermer => {
                     decoder!(a, bb, c);
-                    // c : une exception est en cours, elle prime sur celle de `return`.
+                    // c : une exception est en cours, elle prime sur celle de `return`. Le registre b la
+                    // contient : le `return()` d'un générateur n'en est pas une.
+                    let c = if c != 0 && bb != 0 && g!(bb) == self.rac[rac::SENT] { 0 } else { c };
                     let (o, n) = (g!(a), g!(a + 1));
                     if !est_ent(n) && n != FAUX {
                         let avant = self.rac[rac::LEVE];
@@ -3880,7 +4001,11 @@ impl Vm {
                         self.erreur("TypeError: Classes may not have a static property named 'prototype'");
                         leve!();
                     }
-                    let dr = if c & 0x8000 != 0 { 0 } else { CACHEE };
+                    let mut dr = if c & 0x8000 != 0 { 0 } else { CACHEE };
+                    // Une méthode privée ne se réécrit pas.
+                    if op == Op::DefMethode && self.prive(x) {
+                        dr |= LECTURE;
+                    }
                     if val_ent(self.t.l(self.t.l(f, 3), 5)) as u32 & F_METHODE != 0 {
                         self.t.ev(f, 7, o);
                     }
@@ -3985,7 +4110,7 @@ impl Vm {
                     ranger!();
                     let f = self.cadres.last().unwrap().fon;
                     let p = self.prototype(f);
-                    let p = if self.t.est_objet(p) { p } else { self.rac[rac::P_GEN] };
+                    let p = if self.t.est_objet(p) { p } else { self.rac[if a != 0 { rac::P_AGEN } else { rac::P_GEN }] };
                     let fo = self.forme_racine(p, 1);
                     let o = self.objet_de(fo);
                     let x = self.t.vals(gen::N, 0);
@@ -4067,6 +4192,10 @@ impl Vm {
                     let n = self.nom("\u{1}attendre");
                     self.definir(l, n, g!(bb), 0);
                     s!(a, l);
+                }
+                Op::Racine => {
+                    decoder!(a, bb, c);
+                    s!(a, self.rac[bb | c << 16]);
                 }
                 Op::Proto => {
                     decoder!(a, bb, c);

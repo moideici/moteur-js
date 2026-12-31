@@ -20,6 +20,8 @@ const OBJET: usize = 5;
 pub const DETACHE: i32 = 1;
 pub const PARTAGE: i32 = 2;
 pub const IMMUABLE: i32 = 4;
+/// Les octets sont dans un bloc hors du tas (`partage`), désigné par son rang.
+pub const EXTERNE: i32 = 8;
 /// Une vue dont la longueur suit celle de son tampon.
 pub const AUTO: u32 = u32::MAX;
 /// Au-delà, `RangeError` plutôt que d'épuiser le tas.
@@ -44,24 +46,45 @@ pub fn tampon_de(m: &mut Vm, o: V) -> Option<R> {
 fn tampon(m: &mut Vm, o: V) -> Result<R, ()> {
     tampon_de(m, o).ok_or_else(|| m.erreur("TypeError: Receiver is not an ArrayBuffer"))
 }
-pub fn octets(m: &Vm, t: R) -> &[u8] {
-    let n = val_ent(champ(m, t, LONGUEUR)) as usize;
-    let b = champ(m, t, OCTETS);
-    if n == 0 {
-        return &[];
+pub fn drapeaux(m: &Vm, t: R) -> i32 {
+    val_ent(champ(m, t, DRAPEAUX))
+}
+pub fn maximum(m: &Vm, t: R) -> i32 {
+    val_ent(champ(m, t, MAXIMUM))
+}
+/// Rang du bloc partagé qui porte les octets, s'ils sont sortis du tas.
+pub fn externe(m: &Vm, t: R) -> Option<usize> {
+    (drapeaux(m, t) & EXTERNE != 0).then(|| val_ent(champ(m, t, OCTETS)) as usize)
+}
+pub fn externaliser(m: &mut Vm, t: R, bloc: usize, longueur: usize, max: i32) {
+    let dr = drapeaux(m, t) | EXTERNE | PARTAGE;
+    for (i, v) in [(OCTETS, bloc as i32), (LONGUEUR, longueur as i32), (MAXIMUM, max), (DRAPEAUX, dr)] {
+        poser(m, t, i, ent(v));
     }
-    // SAFETY : un BRUT d'au moins `n` octets, après son en-tête.
-    unsafe { std::slice::from_raw_parts(m.t.p(b).add(2).cast(), n) }
+}
+/// Début et longueur des octets.
+fn zone(m: &Vm, t: R) -> (*mut u8, usize) {
+    if let (Some(i), Some(f)) = (externe(m, t), &m.fils) {
+        // Un autre fil peut avoir agrandi le bloc.
+        return (f.blocs[i].debut(), f.blocs[i].longueur());
+    }
+    let n = val_ent(champ(m, t, LONGUEUR)) as usize;
+    if n == 0 {
+        return (std::ptr::NonNull::dangling().as_ptr(), 0);
+    }
+    // SAFETY : un BRUT, dont les octets suivent l'en-tête.
+    (unsafe { m.t.p(champ(m, t, OCTETS)).add(2).cast() }, n)
+}
+pub fn octets(m: &Vm, t: R) -> &[u8] {
+    let (p, n) = zone(m, t);
+    // SAFETY : `n` octets à partir de `p`.
+    unsafe { std::slice::from_raw_parts(p, n) }
 }
 #[allow(clippy::mut_from_ref)]
 fn octets_mut(m: &Vm, t: R) -> &mut [u8] {
-    let n = val_ent(champ(m, t, LONGUEUR)) as usize;
-    let b = champ(m, t, OCTETS);
-    if n == 0 {
-        return &mut [];
-    }
+    let (p, n) = zone(m, t);
     // SAFETY : comme `octets` ; aucune autre référence à ces octets ne vit pendant l'appel.
-    unsafe { std::slice::from_raw_parts_mut(m.t.p(b).add(2).cast(), n) }
+    unsafe { std::slice::from_raw_parts_mut(p, n) }
 }
 /// Cellule de `n` octets à zéro, où `debut` est recopié.
 fn neufs(m: &mut Vm, n: usize, debut: Option<(R, usize)>) -> R {
@@ -104,12 +127,15 @@ pub fn info(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let (o, q) = (a(m, b, n, 0), a(m, b, n, 1));
     let Some(t) = tampon_de(m, o) else { return Ok(INDEF) };
     Ok(match val_ent(q) {
-        0 => champ(m, t, LONGUEUR),
+        0 => ent(zone(m, t).1 as i32),
         1 => champ(m, t, MAXIMUM),
         _ => champ(m, t, DRAPEAUX),
     })
 }
 fn retailler(m: &mut Vm, t: R, n: usize) {
+    if let (Some(i), Some(f)) = (externe(m, t), &m.fils) {
+        return f.blocs[i].agrandir(n);
+    }
     let ancienne = val_ent(champ(m, t, LONGUEUR)) as usize;
     let cap = m.t.l(champ(m, t, OCTETS), 1) as usize;
     if n > cap {
@@ -198,7 +224,7 @@ pub fn longueur(m: &Vm, o: R) -> Option<u32> {
     if val_ent(champ(m, t, DRAPEAUX)) & DETACHE != 0 {
         return None;
     }
-    let total = val_ent(champ(m, t, LONGUEUR)) as u32;
+    let total = zone(m, t).1 as u32;
     let e = if g == DATAVIEW { 1 } else { GENRES[g as usize] };
     if d > total {
         return None;
@@ -277,7 +303,10 @@ fn decoder(m: &mut Vm, t: R, i: usize, genre: u32, petit: bool) -> V {
     if !petit {
         o[..n].reverse();
     }
-    let x = u64::from_le_bytes(o);
+    valeur(m, u64::from_le_bytes(o), genre)
+}
+/// Valeur JavaScript des bits d'un élément.
+pub fn valeur(m: &mut Vm, x: u64, genre: u32) -> V {
     match genre {
         0 => ent(x as u8 as i8 as i32),
         1 | 2 => ent(x as u8 as i32),

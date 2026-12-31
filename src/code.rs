@@ -156,6 +156,10 @@ pub enum Op {
     LireImport,
     /// a ← nom privé neuf, décrit par la constante bc.
     NouveauPrive,
+    /// L'objet a doit porter en propre le nom privé b.
+    Marque,
+    /// Pose sur a le nom privé b, absent jusque-là ; c : vérifie seulement l'absence.
+    Marquer,
     /// a doit être le résultat d'un itérateur : un objet.
     VerifIterateur,
     /// Délégation finie après une exception ou un retour (b) : un retour rend a.
@@ -205,6 +209,11 @@ pub enum Op {
     Inc,
     /// Sans effet : la constante bc liste les variables visibles de l'eval direct qui suit.
     PorteeEval,
+    /// a ← racine bc (aides internes du moteur).
+    Racine,
+    /// `Appel` en position terminale (option) : b : place de l'appel, c : nombre d'arguments, bit 15 :
+    /// `this` indéfini, bit 14 : écrit `eval(…)`. Suivi d'un `Rendre a`, qui sert quand l'appel reste ordinaire.
+    AppelTerminal,
 }
 #[inline(always)]
 pub fn ins(op: Op, a: u16, b: u16, c: u16) -> u64 {
