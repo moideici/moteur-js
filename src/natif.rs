@@ -1202,7 +1202,7 @@ pub static NATIFS: &[Natif] = &[
     n(Dans("JSON"), "parse", tx::json_parse), n(Dans("JSON"), "stringify", tx::json_stringify),
     it(RE, "apply", Genre::ReflectAppel), it(RE, "construct", Genre::Construire), n(RE, "ownKeys", ob::own_keys), n(RE, "has", ob::r_has), n(RE, "get", ob::r_get),
     n(RE, "set", ob::r_set), n(RE, "defineProperty", ob::r_define), n(RE, "deleteProperty", ob::r_delete), n(RE, "getPrototypeOf", ob::get_proto),
-    n(RE, "setPrototypeOf", ob::r_set_proto), n(RE, "getOwnPropertyDescriptor", ob::descriptor), n(RE, "isExtensible", ob::is_extensible), n(RE, "preventExtensions", ob::r_prevent),
+    n(RE, "setPrototypeOf", ob::r_set_proto), n(RE, "getOwnPropertyDescriptor", ob::descriptor), n(RE, "isExtensible", ob::r_is_extensible), n(RE, "preventExtensions", ob::r_prevent),
     it(Proto(rac::P_GEN), "next", Genre::Suivant), it(Proto(rac::P_GEN), "throw", Genre::Leve), it(Proto(rac::P_GEN), "return", Genre::Retour),
     n(PP, "then", pr::then), n(Dans("Date"), "now", da::now), n(Dans("Date"), "parse", da::parse), n(Dans("Date"), "UTC", da::utc),
     // Réservées à base.js, ou jamais nommées.
@@ -1211,7 +1211,7 @@ pub static NATIFS: &[Natif] = &[
     n(IN, "faibleMettre", ob::faible_mettre), n(IN, "promesse", pr::p_neuve), n(IN, "resoudre", pr::p_resoudre), n(IN, "rejeter", pr::p_rejeter),
     n(IN, "de", pr::p_de), n(IN, "sym", ob::sym), n(IN, "date", da::champ), n(IN, "dateMettre", da::mettre), n(IN, "dateTexte", da::texte), n(IN, "revoquer", ob::revoquer),
     n(IN, "racine", ob::racine), n(IN, "connu", connu), n(IN, "partage", partage), n(IN, "royaume", royaume), n(IN, "pendant", pendant), n(IN, "octets", ob::octets), n(IN, "estPromesse", pr::p_est), n(IN, "iterable", ob::iter_js), n(IN, "coller", ob::coller),
-    n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher),
+    n(IN, "tamponInit", vu::init), n(IN, "tamponInfo", vu::info), n(IN, "tamponTailler", vu::tailler), n(IN, "tamponDetacher", vu::detacher), n(IN, "htmlDda", html_dda),
     n(IN, "tamponCeder", vu::ceder), n(IN, "tamponCopier", vu::copier), n(IN, "vue", vu::neuve), n(IN, "vueInfo", vu::vue_info),
     n(IN, "lireOct", vu::lire_oct), n(IN, "ecrireOct", vu::ecrire_oct),
     n(IN, "estConstructeur", est_constructeur), n(IN, "nommer", nommer), n(IN, "autreRoyaume", autre_royaume), n(IN, "peutAttendre", peut_attendre), n(IN, "dormir", dormir), n(IN, "estRetour", est_retour),
@@ -1281,6 +1281,10 @@ fn partage(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
         m.t.ev(l, 2 + i, v);
     }
     Ok(m.t.l(l, 2 + i))
+}
+/// `$262.IsHTMLDDA` : appelée, elle rend `null`.
+fn html_dda(_: &mut Vm, _: u32, _: u32, _: bool) -> Res {
+    Ok(NUL)
 }
 /// `$262.createRealm()` : le `$262` d'un royaume neuf.
 fn royaume(m: &mut Vm, _: u32, _: u32, _: bool) -> Res {

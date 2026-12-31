@@ -793,7 +793,9 @@
       __lookupSetter__(c) { return chercher_(this, c, 'set'); },
     });
   }
-  mettre(Proxy, { revocable(c, g) { const proxy = new Proxy(c, g); return { proxy, revoke() { N.revoquer(proxy); } }; } });
+  // `revoke` est une fonction sans nom.
+  const revocation = (p) => () => { N.revoquer(p); };
+  mettre(Proxy, { revocable(c, g) { const proxy = new Proxy(c, g); return { proxy, revoke: revocation(proxy) }; } });
   Object.defineProperty(Error, 'stackTraceLimit', { value: 10, writable: true, configurable: true });
   const Agrege = function AggregateError(errors, message) {
     const o = Reflect.construct(Error, [], new.target === undefined ? Agrege : new.target);

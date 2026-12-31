@@ -1308,7 +1308,7 @@ fn extensible(m: &mut Vm, o: V) -> Rs<bool> {
     Ok(m.t.l(o, 0) & INEXT == 0)
 }
 pub fn r_prevent(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
-    let o = a(m, b, n, 0);
+    let o = cible(m, b, n)?;
     if m.t.est(o, k::PROXY) {
         return empecher(m, o).map(bool_v);
     }
@@ -1350,6 +1350,10 @@ pub fn is_frozen(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
 }
 pub fn is_sealed(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     bloque(m, b, n, 1)
+}
+pub fn r_is_extensible(m: &mut Vm, b: u32, n: u32, c: bool) -> Res {
+    cible(m, b, n)?;
+    is_extensible(m, b, n, c)
 }
 pub fn is_extensible(m: &mut Vm, b: u32, n: u32, _: bool) -> Res {
     let r = bloque(m, b, n, 0)?;

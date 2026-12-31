@@ -201,12 +201,17 @@ unsafe fn strict(b: *mut u8, x: V, y: V) -> Option<bool> {
     if x == ent(0) || y == ent(0) { None } else { Some(false) }
 }
 #[inline(always)]
+unsafe fn dda(b: *mut u8, v: V) -> bool {
+    est_ref(v) && v != 0 && sorte(b, v) == k::FON && l(b, v, 0) & DDA != 0
+}
+#[inline(always)]
 unsafe fn vrai(b: *mut u8, v: V) -> Option<bool> {
     if !est_ref(v) {
         return Some(v == VRAI || v & 1 != 0 && v != ent(0));
     }
     match sorte(b, v) {
         k::NUM => None,
+        k::FON => Some(l(b, v, 0) & DDA == 0),
         k::T8 | k::T16 | k::CORDE | k::BIG => Some(l(b, v, 1) != 0),
         _ => Some(true),
     }
@@ -215,7 +220,7 @@ unsafe fn vrai(b: *mut u8, v: V) -> Option<bool> {
 unsafe fn laxiste(b: *mut u8, x: V, y: V) -> Option<bool> {
     let rien = |v: V| v & !8 == INDEF;
     if rien(x) || rien(y) {
-        return Some(rien(x) && rien(y));
+        return Some(rien(x) && (rien(y) || dda(b, y)) || rien(y) && dda(b, x));
     }
     if x & y & 1 != 0 {
         return Some(x == y);
@@ -249,6 +254,9 @@ unsafe fn type_de(b: *mut u8, v: V) -> Option<usize> {
         });
     }
     let t = T[sorte(b, v) as usize & 31] as usize;
+    if t == 6 && dda(b, v) {
+        return Some(0);
+    }
     if t == 8 { None } else { Some(t) }
 }
 
@@ -840,7 +848,11 @@ ops! {$ m pc r b e i a bb c;
         if v == OUI { saut!(c as i16) }
     }
     direct saut_vaut<K: u32, OUI: bool> { if (g!(a) == K) == OUI { saut!(c as i16) } }
-    direct saut_rien<OUI: bool> { if (g!(a) & !8 == INDEF) == OUI { saut!(c as i16) } }
+    direct saut_rien<OUI: bool> {
+        let x = g!(a);
+        // `bb` : venu d'un `== null`, que `document.all` satisfait.
+        if (x & !8 == INDEF || bb != 0 && dda(b, x)) == OUI { saut!(c as i16) }
+    }
     direct saut_type<OUI: bool> {
         let Some(t) = type_de(b, g!(a)) else { lent!() };
         if (t == bb) == OUI { saut!(c as i16) }

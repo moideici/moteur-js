@@ -467,6 +467,12 @@ impl Vm {
             jouer(self, &format!("{installer}($agents); delete globalThis.$agents;"));
             self.global("$agents", TROU);
         }
+        let f = self.fonction_native(natif::numero("htmlDda"));
+        let h = self.t.l(f, 0);
+        self.t.e(f, 0, h | DDA);
+        let o = self.lire_global("$262");
+        let n = self.nom("IsHTMLDDA");
+        self.definir(o, n, f, 0);
         let f = self.fonction_native(natif::numero("tamponDetacher"));
         let o = self.lire_global("$262");
         let n = self.nom("detachArrayBuffer");
@@ -858,6 +864,15 @@ impl Vm {
         }
     }
     /// `Object.defineProperty` : `v` est la valeur, ou la paire d'un accesseur ; `dr` les drapeaux complets.
+    /// Un champ ne se définit ni sur une propriété figée, ni en ajout sur un objet fermé.
+    fn peut_definir(&mut self, o: R, cle: R) -> Res {
+        let f = self.t.l(o, 1);
+        if self.case(f, cle).is_some_and(|c| c & FIXE != 0) || self.t.l(o, 0) & INEXT != 0 && !self.a_propre(o, cle) {
+            let c = self.rust_cle(cle);
+            return Err(self.erreur(&format!("TypeError: Cannot define property {c}")));
+        }
+        Ok(INDEF)
+    }
     pub fn redefinir(&mut self, o: R, cle: R, v: V, dr: u32) {
         let f = self.t.l(o, 1);
         let Some(c) = self.chercher(f, cle) else {
@@ -1047,6 +1062,7 @@ impl Vm {
             return v == VRAI;
         }
         match self.t.sorte(v) {
+            k::FON => self.t.l(v, 0) & DDA == 0,
             k::T8 | k::T16 | k::CORDE | k::BIG => self.t.l(v, 1) != 0,
             k::NUM => {
                 let x = self.t.lire_reel(v);
@@ -1244,6 +1260,9 @@ impl Vm {
         }
         o
     }
+    fn dda(&self, v: V) -> bool {
+        self.t.est(v, k::FON) && self.t.l(v, 0) & DDA != 0
+    }
     pub fn type_de(&self, v: V) -> usize {
         if est_ent(v) {
             return 3;
@@ -1256,6 +1275,7 @@ impl Vm {
                 k::T8 | k::T16 | k::CORDE => 4,
                 k::NUM => 3,
                 k::SYM => 5,
+                k::FON if self.t.l(v, 0) & DDA != 0 => 0,
                 k::FON => 6,
                 k::BIG => 7,
                 k::PROXY if self.appelable(v) => 6,
@@ -1290,6 +1310,9 @@ impl Vm {
     }
     fn laxiste(&mut self, a: V, b: V) -> Result<bool, ()> {
         let rien = |v: V| matches!(v, NUL | INDEF);
+        if rien(a) && self.dda(b) || rien(b) && self.dda(a) {
+            return Ok(true);
+        }
         if rien(a) || rien(b) {
             return Ok(rien(a) && rien(b));
         }
@@ -1686,6 +1709,9 @@ impl Vm {
                 let (c, q) = (self.rust_cle(cle), if o == NUL { "null" } else { "undefined" });
                 return Err(self.erreur(&format!("TypeError: Cannot set properties of {q} (setting '{c}')")));
             }
+            if self.prive(cle) {
+                return Err(self.prive_absent());
+            }
             return Ok(INDEF);
         }
         let h = self.t.l(o, 0);
@@ -2060,6 +2086,7 @@ impl Vm {
         let obj = self.t.est(o, k::OBJ) && self.t.l(o, 0) & (PROTO | GLOBAL) == 0;
         let f0 = if obj { self.t.l(o, 1) } else { 0 };
         if def && self.t.est_objet(o) && !self.t.est(o, k::PROXY) {
+            self.peut_definir(o, cle)?;
             self.redefinir(o, cle, v, 0);
         } else if self.ecrire_(o, cle, v, o)? == MARQUE {
             return Ok(MARQUE);
@@ -2589,6 +2616,9 @@ impl Vm {
                 let d = (n.genre == Genre::ReflectAppel) as u32;
                 let f = self.pl(bas + 1 + d);
                 let (c, a) = (if argc > d { self.pl(bas + 2 + d) } else { INDEF }, if argc > 1 + d { self.pl(bas + 3 + d) } else { INDEF });
+                if d == 1 && !self.t.est_objet(a) {
+                    return Err(self.erreur("TypeError: Reflect.apply : the argument list is not an object"));
+                }
                 self.pw(bas, f);
                 self.pw(bas + 1, c);
                 let m = self.deverser(bas + 2, a)?;
@@ -2599,6 +2629,9 @@ impl Vm {
                 let (a, nt) = (if argc > 1 { self.pl(bas + 3) } else { INDEF }, if argc > 2 { self.pl(bas + 4) } else { f });
                 if !self.constructeur(f) || !self.constructeur(nt) {
                     return Err(self.erreur("TypeError: Reflect.construct : not a constructor"));
+                }
+                if !self.t.est_objet(a) {
+                    return Err(self.erreur("TypeError: Reflect.construct : the argument list is not an object"));
                 }
                 self.pw(bas, f);
                 self.pw(bas + 1, INDEF);
@@ -3375,6 +3408,7 @@ impl Vm {
                         }
                         let x = ou!(self.cle(x));
                         if op == Op::DefinirEl {
+                            ou!(self.peut_definir(o, x));
                             self.redefinir(o, x, v, 0);
                         } else {
                             let r = self.ecrire_(o, x, v, o);
@@ -3440,6 +3474,10 @@ impl Vm {
                     decoder!(a, bb, c);
                     let (o, k) = (g!(a), g!(bb));
                     if self.t.est_objet(o) && !self.t.est(o, k::PROXY) {
+                        if self.t.l(o, 0) & INEXT != 0 && self.propre(o, k).is_none() {
+                            self.erreur("TypeError: Cannot define a private member on a non-extensible object");
+                            leve!();
+                        }
                         if self.propre(o, k).is_some() {
                             self.erreur("TypeError: Cannot initialize private members twice on the same object");
                             leve!();
@@ -3771,13 +3809,13 @@ impl Vm {
                 }
                 Op::SautRien => {
                     decoder!(a, bb, c);
-                    if matches!(g!(a), NUL | INDEF) {
+                    if matches!(g!(a), NUL | INDEF) || bb != 0 && self.dda(g!(a)) {
                         saut!(c as i16);
                     }
                 }
                 Op::SautPasRien => {
                     decoder!(a, bb, c);
-                    if !matches!(g!(a), NUL | INDEF) {
+                    if !(matches!(g!(a), NUL | INDEF) || bb != 0 && self.dda(g!(a))) {
                         saut!(c as i16);
                     }
                 }
@@ -4181,8 +4219,12 @@ impl Vm {
                 Op::LireSuper => {
                     decoder!(a, bb, c);
                     let (h, x) = (self.t.l(self.cadres.last().unwrap().fon, 7), g!(bb));
-                    let x = ou!(self.cle(x));
+                    // La base est prise avant que la clé ne soit convertie, qui peut la changer.
                     let p = if h == 0 { NUL } else { self.proto_de(h) };
+                    self.sans_gc += 1;
+                    let x = self.cle(x);
+                    self.sans_gc -= 1;
+                    let x = ou!(x);
                     if h != 0 && p == NUL {
                         self.erreur("TypeError: Cannot read properties of null (super)");
                         leve!();
@@ -4197,14 +4239,18 @@ impl Vm {
                 Op::EcrireSuper => {
                     decoder!(a, bb, c);
                     let (h, x, v) = (self.t.l(self.cadres.last().unwrap().fon, 7), g!(a), g!(bb));
-                    let x = ou!(self.cle(x));
                     let p = if h == 0 { NUL } else { self.proto_de(h) };
+                    self.sans_gc += 1;
+                    let x = self.cle(x);
+                    self.sans_gc -= 1;
+                    let x = ou!(x);
                     if h != 0 && p == NUL {
                         self.erreur("TypeError: Cannot set properties of null (super)");
                         leve!();
                     }
                     let o = g!(0);
-                    if ou!(self.ecrire_(if p == NUL { o } else { p }, x, v, o)) == MARQUE { jouer!(u16::MAX) }
+                    let r = self.ecrire_(if p == NUL { o } else { p }, x, v, o);
+                    if ou!(self.tolerer(r)) == MARQUE { jouer!(u16::MAX) }
                 }
                 Op::VerifGlobal => {
                     let n = (i >> 32) as usize;

@@ -185,6 +185,8 @@ struct Comp<'a, 'g> {
     etiquette: Option<String>,
     /// Noms propres des expressions de fonction rencontrées.
     soi: FxHashSet<SymbolId>,
+    /// Noms des classes en cours : constants dans leur corps.
+    figes: Vec<SymbolId>,
     restes: (u16, u16),
     /// Sauts des `?.` en cours, par chaîne.
     chaines: Vec<Vec<usize>>,
@@ -394,7 +396,7 @@ fn compiler_avec(src: &str, g: &mut dyn Globales, decalage: u32, eval: Option<&E
         }
     }
     let terminaux = g.appels_terminaux() || terminaux::demandes(&prog.directives);
-    let mut c = Comp { terminaux, sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![], declare: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
+    let mut c = Comp { terminaux, sc, g, p: Programme { fonctions: vec![], noms: vec![], non_geres: vec![], declare: vec![] }, lieux: Table(vec![None; sc.symbols_len()]), captures, tot, c: vec![], noms: FxHashMap::default(), src, decalage, etiquette: None, soi: Default::default(), figes: vec![], restes: (0, 0), chaines: vec![], classes: vec![], eval: cx.clone(), en_eval: eval.is_some(), cible: None, extra: 0, champs: false, avec: vec![], infos: Default::default(), avecs: vec![], externes: Default::default(), longues: longues.to_vec(), trop_longues: vec![], annexe, adresse: module.as_ref().map_or(String::new(), |m| m.0.clone()) };
     c.p.fonctions.push(vide("", (0, src.len() as u32)));
     let niveaux = eval.and_then(|e| e.externes.iter().map(|x| x.1 + 1).max()).unwrap_or(0);
     c.ouvrir("", 0, niveaux, (0, src.len() as u32));
@@ -2416,13 +2418,13 @@ impl<'a> Comp<'a, '_> {
     fn registre_de(&self, i: &IdentifierReference, l: Lieu) -> Option<Rg> {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
         match l {
-            Lieu::Reg(r) if !s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable() || self.soi.contains(&s)) => Some(r),
+            Lieu::Reg(r) if !s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable() || self.soi.contains(&s) || self.figes.contains(&s)) => Some(r),
             _ => None,
         }
     }
     fn affecter_nom(&mut self, i: &IdentifierReference, l: Lieu, r: Rg) {
         let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id());
-        if matches!(l, Lieu::Import(..)) || s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable()) {
+        if matches!(l, Lieu::Import(..)) || s.is_some_and(|s| self.sc.symbol_flags(s).is_const_variable() || self.figes.contains(&s)) {
             self.emet(Op::ConstErreur, 0, 0, 0);
         } else if s.is_some_and(|s| self.soi.contains(&s)) {
             // Le nom d'une expression de fonction ne se réaffecte pas : ignoré, ou erreur en mode strict.
@@ -2540,10 +2542,37 @@ impl<'a> Comp<'a, '_> {
         // Le résultat reste après la fermeture du contexte de la classe.
         let res = self.reg();
         let parent = self.reg();
-        if let Some(s) = c.heritage.as_ref().map(|h| &h.expression) {
-            self.vers(s, parent)?;
-        }
         let ouvert = self.declarer(c.scope_id.get(), &[]);
+        // Le nom est constant dans la classe ; si quelque chose le réaffecte ailleurs, la classe en
+        // garde sa propre liaison.
+        let soi = c.id.as_ref().and_then(|i| i.symbol_id.get().map(|s| (s, i.name.as_str())));
+        let mut dehors = None;
+        if let Some((s, _)) = soi {
+            self.figes.push(s);
+            if c.is_declaration() && self.sc.get_resolved_references(s).any(|r| r.is_write()) {
+                self.emet32(Op::OuvrirCtx, 0, 1);
+                self.h().ctx += 1;
+                let l = Lieu::Ctx(self.h().ctx, 0);
+                dehors = self.lieux.get(&s).copied();
+                self.lieux.insert(s, l);
+            }
+        }
+        if let Some(h) = c.heritage.as_ref().map(|h| &h.expression) {
+            // `class C extends C` : en zone morte tant que la classe n'est pas créée.
+            let lu = soi.filter(|(_, n)| self.src[h.span().start as usize..h.span().end as usize].contains(n));
+            if let Some(&l) = lu.and_then(|(s, _)| self.lieux.get(&s)).filter(|l| !matches!(l, Lieu::Global(_))) {
+                let r = self.imm(None, TROU);
+                self.ecrire(l, r);
+            }
+            let ajoute = lu.filter(|(s, _)| !self.tot.contains(s)).map(|x| x.0);
+            if let Some(s) = ajoute {
+                self.tot.0[s.index()] = true;
+            }
+            self.vers(h, parent)?;
+            if let Some(s) = ajoute {
+                self.tot.0[s.index()] = false;
+            }
+        }
         // Évaluée plusieurs fois, ou contenant un `eval` qui devra les retrouver.
         let repetee = !prives.is_empty() && (self.c.len() > 1 || !self.h().boucles.is_empty() || self.src[c.span.start as usize..c.span.end as usize].contains("eval"));
         let id = c.span.start + self.decalage;
@@ -2746,6 +2775,14 @@ impl<'a> Comp<'a, '_> {
             self.h().ctx -= 1;
         }
         self.emet(Op::Copie, res, f, 0);
+        if let Some((s, _)) = soi {
+            self.figes.pop();
+            if let Some(l) = dehors {
+                self.emet(Op::FermerCtx, 1, 0, 0);
+                self.h().ctx -= 1;
+                self.lieux.insert(s, l);
+            }
+        }
         self.fermer(ouvert);
         self.h().libre = res + 1;
         Ok(res)
@@ -2816,7 +2853,8 @@ impl<'a> Comp<'a, '_> {
                             (_, true) => Op::SautRien,
                             _ => Op::SautPasRien,
                         };
-                        return Ok(vec![self.emet(op, r, 0, 0)]);
+                        // `== null` : `document.all` y passe aussi, pas dans `??` ni `?.`.
+                        return Ok(vec![self.emet(op, r, !strict as u16, 0)]);
                     }
                     if strict && est_indef(x) {
                         let r = self.expr(y)?;
@@ -2979,6 +3017,10 @@ impl<'a> Comp<'a, '_> {
     fn membre(&mut self, m: &'a MemberExpression<'a>) -> E<(Rg, Cle)> {
         if matches!(m.object(), Expression::Super(_)) {
             self.ceci_lie(None);
+            // Avant `super()`, `this` n'existe pas encore : refusé avant d'évaluer la clé.
+            if self.h().derive && !self.h().fleche && self.h().ceci.is_none() {
+                self.emet(Op::Verifier, 0, 0, 0);
+            }
             let k = match m {
                 MemberExpression::StaticMemberExpression(s) => self.texte(None, &s.property.name),
                 MemberExpression::ComputedMemberExpression(c) => self.expr(&c.expression)?,
@@ -3541,7 +3583,13 @@ impl<'a> Comp<'a, '_> {
                                         Some(n) => {
                                             self.texte(Some(k), &n);
                                         }
-                                        None => self.vers(p.key.to_expression(), k)?,
+                                        None => {
+                                            self.vers(p.key.to_expression(), k)?;
+                                            // La clé est convertie avant que la valeur ne soit évaluée.
+                                            if !matches!(&p.value, Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::NullLiteral(_) | Expression::BooleanLiteral(_)) {
+                                                self.emet(Op::Cle, k, k, 0);
+                                            }
+                                        }
                                     }
                                     let anonyme = matches!(&p.value, Expression::ArrowFunctionExpression(_)) || matches!(&p.value, Expression::FunctionExpression(f) if f.id.is_none()) || matches!(&p.value, Expression::ClassExpression(c) if c.id.is_none());
                                     let v = self.expr(&p.value)?;
@@ -3642,6 +3690,13 @@ impl<'a> Comp<'a, '_> {
                             self.imm(Some(t), VRAI);
                             self.poser(vec![j])?;
                             return Ok(self.copie(t, d));
+                        }
+                        if let Some(m) = a.as_member_expression().filter(|m| matches!(m.object(), Expression::Super(_))) {
+                            // La clé est évaluée, sans être convertie ; puis c'est une ReferenceError.
+                            self.membre(m)?;
+                            let r = self.imm(None, TROU);
+                            self.emet(Op::Verifier, r, 0, 0);
+                            return Ok(self.copie(r, d));
                         }
                         let Some(m) = a.as_member_expression() else {
                             if let Expression::Identifier(i) = a {

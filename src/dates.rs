@@ -253,6 +253,10 @@ fn iso(s: &str) -> Option<f64> {
 }
 fn analyser(s: &str) -> f64 {
     let s = s.trim();
+    // L'année zéro ne s'écrit pas avec un signe moins.
+    if s.starts_with("-000000") {
+        return f64::NAN;
+    }
     if let Some(t) = iso(s) {
         return t;
     }
